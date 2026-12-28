@@ -6,6 +6,12 @@ This file follows the Keep a Changelog format at keepachangelog.com.
 This project follows Semantic Versioning at semver.org.
 
 ## [Unreleased]
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0-dev.2](https://github.com/JorDunn/skuggsja/compare/v0.1.0-dev.1...v0.1.0-dev.2) - 2026-12-25
 
