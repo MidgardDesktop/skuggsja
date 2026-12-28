@@ -97,7 +97,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use midgard::Chrome;
+use midgard::{Chrome, Theme};
 use serde::Serialize;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type, Value};
@@ -186,6 +186,11 @@ fn record_glyph(size: i32, filled: bool, color: midgard::theme::Color) -> (i32, 
     (size, size, pixels)
 }
 
+/// The record glyph's color: the shell's "live" color.
+fn glyph_color(theme: &Theme) -> midgard::theme::Color {
+    theme.ground(Chrome::Shell).interaction.active
+}
+
 /// `M:SS` (no hours field — a recording running past 99 minutes is not a
 /// case worth a wider format for a tray tooltip). Pure; unit-tested below.
 fn format_elapsed(elapsed: Duration) -> String {
@@ -252,7 +257,7 @@ impl SniItem {
         vec![record_glyph(
             GLYPH_SIZE,
             self.is_active(),
-            theme.ground(Chrome::Shell).interaction.active,
+            glyph_color(&theme),
         )]
     }
 
@@ -658,18 +663,31 @@ pub(crate) async fn install(
 mod tests {
     use super::*;
 
-    fn terracotta() -> midgard::theme::Color {
-        crate::modules::classic_theme()
-            .ground(Chrome::Shell)
-            .interaction
-            .active
+    fn accent() -> midgard::theme::Color {
+        glyph_color(&crate::modules::classic_theme())
+    }
+
+    #[test]
+    fn the_glyph_takes_the_shell_accent_in_every_theme() {
+        for (name, theme) in crate::modules::every_theme() {
+            let color = theme.ground(Chrome::Shell).interaction.active;
+            assert_eq!(glyph_color(&theme), color, "{name}");
+            let (_, _, pixels) = record_glyph(GLYPH_SIZE, true, glyph_color(&theme));
+            let center = (GLYPH_SIZE / 2) as usize;
+            let offset = (center * GLYPH_SIZE as usize + center) * 4;
+            assert_eq!(
+                pixels[offset..offset + 4],
+                [color.a, color.r, color.g, color.b],
+                "{name}"
+            );
+        }
     }
 
     // -- record_glyph ---------------------------------------------------
 
     #[test]
     fn a_filled_glyph_has_an_opaque_center_pixel() {
-        let (width, height, pixels) = record_glyph(GLYPH_SIZE, true, terracotta());
+        let (width, height, pixels) = record_glyph(GLYPH_SIZE, true, accent());
         assert_eq!((width, height), (GLYPH_SIZE, GLYPH_SIZE));
         let center = (GLYPH_SIZE / 2) as usize;
         let offset = (center * GLYPH_SIZE as usize + center) * 4;
@@ -682,7 +700,7 @@ mod tests {
 
     #[test]
     fn an_outline_glyph_has_a_transparent_center_pixel() {
-        let (_, _, pixels) = record_glyph(GLYPH_SIZE, false, terracotta());
+        let (_, _, pixels) = record_glyph(GLYPH_SIZE, false, accent());
         let center = (GLYPH_SIZE / 2) as usize;
         let offset = (center * GLYPH_SIZE as usize + center) * 4;
         assert_eq!(
@@ -696,7 +714,7 @@ mod tests {
         // A circle inscribed in a square never reaches the corners, filled
         // or not — this is really a byte-order + bounds sanity check.
         for filled in [true, false] {
-            let (width, height, pixels) = record_glyph(GLYPH_SIZE, filled, terracotta());
+            let (width, height, pixels) = record_glyph(GLYPH_SIZE, filled, accent());
             let corner = 0usize;
             assert_eq!(pixels[corner * 4], 0, "top-left corner, filled={filled}");
             let bottom_right = ((height - 1) as usize * width as usize + (width - 1) as usize) * 4;
@@ -729,7 +747,7 @@ mod tests {
         // No antialiasing — a tray icon this small gains nothing from it,
         // and it would double the number of distinct alpha values a test
         // has to reason about for no visible benefit at 24x24.
-        let (_, _, pixels) = record_glyph(GLYPH_SIZE, true, terracotta());
+        let (_, _, pixels) = record_glyph(GLYPH_SIZE, true, accent());
         for alpha in pixels.iter().step_by(4) {
             assert!(
                 *alpha == 0 || *alpha == 0xff,

@@ -1,4 +1,4 @@
-//! The camera-flash overlay: a full-output, click-through ivory flash that
+//! The camera-flash overlay: a full-output, click-through flash of light that
 //! begins fading the instant a screenshot is taken (PLAN.md Stage 6, task 1
 //! — the shutter feedback the Context section's "macOS-esque capture
 //! experience" describes).
@@ -10,7 +10,7 @@
 //! capture is in flight, because screencopy composites layer-shell surfaces
 //! (`docs/CAPTURE-RESEARCH.md` §1.5) — a flash showing when the capture runs
 //! would show up *in* the screenshot. So the sequence `main.rs` drives is:
-//! capture → save → [`Flash::trigger`] jumps to full ivory opacity → fade to
+//! capture → save → [`Flash::trigger`] jumps to full opacity → fade to
 //! nothing. Perceptually this still reads as "the screen just flashed", even
 //! though causally the capture already happened — same trick a physical
 //! camera's LCD "flash" review does.
@@ -63,7 +63,7 @@ pub struct Flash {
 }
 
 impl Flash {
-    /// Start (or restart) the flash at full ivory opacity. Called once per
+    /// Start (or restart) the flash at full opacity. Called once per
     /// successful screenshot — see `main.rs`'s `Message::CaptureTaken` arm.
     pub fn trigger(&mut self, now: Instant) {
         self.started = Some(now);
@@ -79,7 +79,7 @@ impl Flash {
         }
     }
 
-    /// The ivory fill's opacity: `1.0` the instant the flash starts,
+    /// The fill's opacity: `1.0` the instant the flash starts,
     /// linearly down to `0.0` at `fade`. Never negative, never above `1.0`
     /// — a `now` before `started` (unreachable in practice, since
     /// `main.rs` always triggers and ticks off the same clock, but the
@@ -120,24 +120,31 @@ impl Flash {
         }
     }
 
-    /// The whole surface: an ivory fill at [`Self::opacity`]. No
+    /// The whole surface: a light fill at [`Self::opacity`]. No
     /// interactive widgets — click-through is enforced at the layer-shell
     /// level (`main.rs`'s `flash_surface_settings`, `events_transparent:
     /// true`); this `view` having nothing to click is the belt to that
     /// braces.
     pub fn view(&self, theme: &Theme, now: Instant, fade: Duration) -> Element<'static, Message> {
         let opacity = self.opacity(now, fade);
-        let mut ivory = theme.ground(Chrome::Shell).control.rest.into_iced();
-        ivory.a = opacity;
+        let mut wash = wash_color(theme).into_iced();
+        wash.a = opacity;
         container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(ivory)),
+                background: Some(iced::Background::Color(wash)),
                 ..container::Style::default()
             })
             .into()
     }
+}
+
+/// The color the flash washes the screen with, before the fade sets its alpha:
+/// the light one of the shell's two, since a camera flash is light. A control
+/// fill would not do, as a theme may draw controls at rest with no fill.
+fn wash_color(theme: &Theme) -> midgard::theme::Color {
+    crate::modules::dark_and_light(theme, Chrome::Shell).1
 }
 
 /// One frame of the fade. Carries no data — `main.rs` re-reads
@@ -155,6 +162,21 @@ mod tests {
     use super::*;
 
     const FADE: Duration = Duration::from_millis(140);
+
+    #[test]
+    fn the_flash_is_a_wash_of_light_in_every_theme() {
+        let brightness =
+            |c: midgard::theme::Color| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+        for (name, theme) in crate::modules::every_theme() {
+            let ground = theme.ground(Chrome::Shell);
+            let lighter = if brightness(ground.text.primary) > brightness(ground.surface.base) {
+                ground.text.primary
+            } else {
+                ground.surface.base
+            };
+            assert_eq!(wash_color(&theme), lighter, "{name}");
+        }
+    }
 
     #[test]
     fn idle_flash_is_never_active_and_fully_transparent() {
