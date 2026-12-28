@@ -87,7 +87,8 @@ use std::time::UNIX_EPOCH;
 
 use iced::widget::{button, column, container, image, row, scrollable, text, Space};
 use iced::{Center, Element, Length};
-use saola_theme::{Chrome, ColorExt, Surface, Theme};
+use midgard::theme::TypeRole;
+use midgard::{Chrome, ColorExt, Theme};
 
 use crate::capture::Frame;
 use crate::config::CaptureConfig;
@@ -562,24 +563,18 @@ impl HistoryModel {
         list = list.push(
             row![
                 text("Capture history")
-                    .font(saola_theme::convert::ui_font(theme))
-                    .size(theme.typography.size.section_heading)
-                    .color(theme.on_paper.primary.into_iced()),
+                    .font(midgard::convert::ui_font(theme))
+                    .size(theme.typography.role(TypeRole::Section).size)
+                    .color(theme.ground(Chrome::Window).text.primary.into_iced()),
                 Space::new().width(Length::Fill),
                 button(
                     text("Refresh")
-                        .font(saola_theme::convert::ui_font_regular(theme))
-                        .size(theme.typography.size.secondary)
+                        .font(midgard::convert::ui_font_regular(theme))
+                        .size(theme.typography.role(TypeRole::Secondary).size)
                 )
                 // `Chrome::Window`: this button lives inside the app
-                // window, not shell chrome. A no-op on `Surface::Paper`
-                // today (the two chromes are identical there) — the correct
-                // variant if an ink app-window mode ever ships.
-                .style(saola_theme::style::button::rest(
-                    theme,
-                    Surface::Paper,
-                    Chrome::Window,
-                ))
+                // window, not shell chrome, whose ground is dark.
+                .style(midgard::style::button::rest(theme, Chrome::Window))
                 .on_press(Message::Refresh),
             ]
             .align_y(Center),
@@ -596,21 +591,27 @@ impl HistoryModel {
                      independently — the result can be much larger than the recording \
                      itself. Export only what you plan to share.",
                 )
-                .font(saola_theme::convert::ui_font_regular(theme))
-                .size(theme.typography.size.meta)
-                .color(theme.on_paper.tertiary.into_iced()),
+                .font(midgard::convert::ui_font_regular(theme))
+                .size(theme.typography.role(TypeRole::Meta).size)
+                .color(theme.ground(Chrome::Window).text.tertiary.into_iced()),
             );
         }
 
         if let Some(feedback) = &self.feedback {
             let (message, color) = match feedback {
-                Ok(message) => (message.clone(), theme.on_paper.secondary.into_iced()),
-                Err(message) => (message.clone(), theme.on_paper.secondary.into_iced()),
+                Ok(message) => (
+                    message.clone(),
+                    theme.ground(Chrome::Window).text.secondary.into_iced(),
+                ),
+                Err(message) => (
+                    message.clone(),
+                    theme.ground(Chrome::Window).text.secondary.into_iced(),
+                ),
             };
             list = list.push(
                 text(message)
-                    .font(saola_theme::convert::ui_font_regular(theme))
-                    .size(theme.typography.size.secondary)
+                    .font(midgard::convert::ui_font_regular(theme))
+                    .size(theme.typography.role(TypeRole::Secondary).size)
                     .color(color),
             );
         }
@@ -618,9 +619,9 @@ impl HistoryModel {
         if self.rows.is_empty() {
             list = list.push(
                 text("No captures yet.")
-                    .font(saola_theme::convert::ui_font_regular(theme))
-                    .size(theme.typography.size.secondary)
-                    .color(theme.on_paper.tertiary.into_iced()),
+                    .font(midgard::convert::ui_font_regular(theme))
+                    .size(theme.typography.role(TypeRole::Secondary).size)
+                    .color(theme.ground(Chrome::Window).text.tertiary.into_iced()),
             );
         } else {
             for row_state in &self.rows {
@@ -636,7 +637,7 @@ impl HistoryModel {
         scrollable(list.padding(theme.sizes.popover_padding))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(saola_theme::style::scrollable::rest(theme, Surface::Paper))
+            .style(midgard::style::scrollable::rest(theme, Chrome::Window))
             .into()
     }
 }
@@ -684,9 +685,9 @@ fn row_view<'a>(
             // closure, not captured as `theme` itself — the closure must be
             // `'static` (this whole tile is `Element<'static, _>`) and
             // `theme` here is only `&'_ Theme`, the same reason
-            // `modules::toast::ink_card_style` takes bare `Color`s rather
+            // `modules::overlay::SelectionPainter` holds bare `Color`s rather
             // than a borrowed theme.
-            let paper = theme.palette.paper.into_iced();
+            let paper = theme.ground(Chrome::Window).surface.base.into_iced();
             container(Space::new())
                 .width(Length::Fixed(THUMBNAIL_MAX_DIM as f32))
                 .height(Length::Fixed((THUMBNAIL_MAX_DIM as f32) * 0.7))
@@ -705,16 +706,16 @@ fn row_view<'a>(
 
     let meta = column![
         text(row_state.item.file_name())
-            .font(saola_theme::convert::mono_font(theme))
-            .size(theme.typography.size.secondary)
-            .color(theme.on_paper.primary.into_iced()),
+            .font(midgard::convert::mono_font(theme))
+            .size(theme.typography.role(TypeRole::Code).size)
+            .color(theme.ground(Chrome::Window).text.primary.into_iced()),
         text(format!(
             "{kind_label} · {}",
             format_bytes(row_state.item.bytes())
         ))
-        .font(saola_theme::convert::ui_font_regular(theme))
-        .size(theme.typography.size.meta)
-        .color(theme.on_paper.tertiary.into_iced()),
+        .font(midgard::convert::ui_font_regular(theme))
+        .size(theme.typography.role(TypeRole::Meta).size)
+        .color(theme.ground(Chrome::Window).text.tertiary.into_iced()),
     ]
     .spacing(2.0)
     .width(Length::Fill);
@@ -738,9 +739,9 @@ fn row_view<'a>(
 fn confirm_delete_row(theme: &Theme, path: PathBuf) -> Element<'static, Message> {
     row![
         text("Delete this capture? This can't be undone.")
-            .font(saola_theme::convert::ui_font_regular(theme))
-            .size(theme.typography.size.secondary)
-            .color(theme.on_paper.primary.into_iced()),
+            .font(midgard::convert::ui_font_regular(theme))
+            .size(theme.typography.role(TypeRole::Secondary).size)
+            .color(theme.ground(Chrome::Window).text.primary.into_iced()),
         small_button(theme, "Delete", true, Some(Message::DeleteConfirmed(path))),
         small_button(theme, "Cancel", false, Some(Message::DeleteCancelled)),
     ]
@@ -828,25 +829,19 @@ fn small_button(
     on_press: Option<Message>,
 ) -> Element<'static, Message> {
     let content = text(label.to_string())
-        .font(saola_theme::convert::ui_font_regular(theme))
-        .size(theme.typography.size.meta);
+        .font(midgard::convert::ui_font_regular(theme))
+        .size(theme.typography.role(TypeRole::Meta).size);
 
     if primary {
         button(content)
-            .style(saola_theme::style::button::active(theme, Surface::Paper))
+            .style(midgard::style::button::active(theme, Chrome::Window))
             .on_press_maybe(on_press)
             .into()
     } else {
         button(content)
             // `Chrome::Window`: this row action lives inside the app
-            // window, not shell chrome. A no-op on `Surface::Paper` today
-            // (the two chromes are identical there) — the correct variant
-            // if an ink app-window mode ever ships.
-            .style(saola_theme::style::button::rest(
-                theme,
-                Surface::Paper,
-                Chrome::Window,
-            ))
+            // window, not shell chrome, whose ground is dark.
+            .style(midgard::style::button::rest(theme, Chrome::Window))
             .on_press_maybe(on_press)
             .into()
     }

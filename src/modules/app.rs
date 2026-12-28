@@ -1,6 +1,6 @@
 //! `skuggsja window [edit <path>]` — the separate-process app window
 //! (PLAN.md Stage 9; Architecture: "a plain iced multi-window app ... on
-//! `Surface::Paper` as a regular niri toplevel. It is a D-Bus client of the
+//! `Chrome::Window` as a regular niri toplevel. It is a D-Bus client of the
 //! daemon: capture buttons call the daemon and hide the window").
 //!
 //! # Why this is a *plain* `iced::application`, not another `iced_layershell`
@@ -11,8 +11,7 @@
 //! `iced_layershell::build_pattern::daemon` in `main.rs` — Architecture
 //! forces that split ("iced_layershell's daemon hosts layer-shell surfaces
 //! only, not xdg toplevels"). This module is the other half: a normal
-//! desktop window (rounded, bordered, shadowed — `Surface::Paper`'s own
-//! chrome, §7), opened with plain `iced::application`, running in its own
+//! desktop window (rounded and shadowed; niri draws the border), opened with plain `iced::application`, running in its own
 //! process (`main.rs::run_window` spawns it, or execs it directly for
 //! `skuggsja window`). It shares nothing with the daemon's event loop
 //! or state — every capture request crosses the same `io.nodetwo.Midgard.Capture1`
@@ -89,7 +88,7 @@
 //!
 //! **The main window's chrome** (the outer `container::window`-styled container,
 //! the 46px header):
-//! 1. Ivory (`Surface::Paper`) — a window, not shell chrome, per §2.
+//! 1. Ivory (`Chrome::Window`) — a window, not shell chrome, per §2.
 //! 2. Exactly one terracotta element: the Capture/Start Recording button
 //!    (`button::active`) — the live action, matching the toolbar's own
 //!    Capture button precedent in `modules::overlay`.
@@ -97,12 +96,12 @@
 //!    `button::bare` for Close, `segmented::segment`'s unselected arm,
 //!    `toggler`'s off state) — ink-on-paper text throughout, the opposite
 //!    of its fill, per the rule.
-//! 4. Body/label text is `typography.size.body`/`secondary` ≥ 13px; the
-//!    section labels are `size.label` (11px, Mono 500, uppercased in code
+//! 4. Body/label text is `TypeRole::BodyStrong`/`Secondary` ≥ 13px; the
+//!    section labels are `TypeRole::Label` (11px, Mono 500, uppercased in code
 //!    since iced 0.14 has no letter-spacing property to add the spec's
 //!    0.12em) — no counting readout exists on this surface, so tabular
 //!    numerals don't apply here the way they do on the overlay/toast.
-//! 5. Corners: `radii.window` (24px) on the outer chrome, `radii.pill` on
+//! 5. Corners: `radius.window` (24px) on the outer chrome, `radius.control` on
 //!    every button/toggle/segment — no sub-18px radius anywhere.
 //! 6. Zero serif — the "Midgard Capture" header title is Sans, not Serif;
 //!    this surface has no dialog title or section heading role to earn one.
@@ -113,8 +112,7 @@
 //!    surfaces' timed fades; not a violation, since "does it animate" only
 //!    binds surfaces that do.
 //! 9. N/A — not a popover.
-//! 10. Added a colour? No — ink/ivory/terracotta only, `container::window`'s own
-//!     ink border included.
+//! 10. Added a colour? No — ink/ivory/terracotta only.
 //!
 //! **The editor** (`modules::editor`, real as of Stage 14) shares the same
 //! header chrome above; its own body walks §11 independently in that
@@ -130,13 +128,14 @@ use iced::widget::{
     button, column, container, mouse_area, row, rule, scrollable, text, toggler, Space,
 };
 use iced::{window, Center, Element, Length, Padding, Subscription, Task};
-use saola_theme::{Chrome, ColorExt, Surface, Theme};
+use midgard::theme::TypeRole;
+use midgard::{Chrome, ColorExt, Theme};
 use zbus::Connection;
 
 use crate::cli::{self, AudioSource, ShotKind};
 use crate::config::{CaptureConfig, ImageFormat, VideoPreset};
 use crate::dbus::Capture1Proxy;
-use crate::modules::{editor, history, picker};
+use crate::modules::{classic_theme, editor, history, picker};
 
 // ---------------------------------------------------------------------
 // Entry point
@@ -179,8 +178,8 @@ pub fn window_mode_from_action(action: Option<&cli::WindowAction>) -> WindowMode
 /// already available here (a plain enum, not yet boxed into the boot
 /// closure), so the branch costs nothing.
 pub fn run(mode: WindowMode) -> iced::Result {
-    let theme = Theme::saola();
-    let default_font = saola_theme::convert::ui_font(&theme);
+    let theme = classic_theme();
+    let default_font = midgard::convert::ui_font(&theme);
     let (size, resizable) = match &mode {
         WindowMode::Main => (
             iced::Size::new(theme.sizes.popover_width, window_height(&theme)),
@@ -391,7 +390,7 @@ struct App {
 
 impl App {
     fn boot(mode: WindowMode) -> (App, Task<Message>) {
-        let theme = Theme::saola();
+        let theme = classic_theme();
         let config = CaptureConfig::load(CaptureConfig::resolve_path(None).as_deref());
 
         let view = match &mode {
@@ -455,7 +454,7 @@ impl App {
     }
 
     fn theme(&self) -> iced::Theme {
-        saola_theme::to_iced_theme(&self.theme)
+        midgard::to_iced_theme(&self.theme, Chrome::Window)
     }
 
     /// See [`run`]'s doc comment on `.transparent(true)` for why this
@@ -771,7 +770,7 @@ impl App {
         let theme = &self.theme;
         let head = header(theme, &self.title());
         let divider =
-            rule::horizontal(1.0).style(saola_theme::style::rule::rest(theme, Surface::Paper));
+            rule::horizontal(1.0).style(midgard::style::rule::rest(theme, Chrome::Window));
         let body = match &self.view {
             ViewState::Main => self.main_view(),
             ViewState::Editor {
@@ -799,7 +798,7 @@ impl App {
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(saola_theme::style::container::window(theme, Surface::Paper))
+            .style(midgard::style::container::window(theme, Chrome::Window))
             .into()
     }
 
@@ -945,14 +944,12 @@ impl App {
         // The style is not optional decoration: an unstyled `scrollable`
         // renders iced's *default* scrollbar, which is a near-black rail
         // that ignores the theme entirely and paints straight over
-        // `container::window`'s rounded corner. `saola_theme::style::scrollable::
-        // rest` is the surface-aware answer (track-role rail, ivory thumb,
-        // terracotta while dragged) and already existed in v0.5.0 — it was
-        // simply never wired up here.
+        // `container::window`'s rounded corner. `midgard::style::scrollable::rest`
+        // is the themed one (track-role rail, terracotta thumb while dragged).
         scrollable(list.padding(theme.sizes.popover_padding))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(saola_theme::style::scrollable::rest(theme, Surface::Paper))
+            .style(midgard::style::scrollable::rest(theme, Chrome::Window))
             .into()
     }
 }
@@ -1259,16 +1256,16 @@ enum Message {
 /// `mouse_area` and starts a window drag.
 fn header(theme: &Theme, title: &str) -> Element<'static, Message> {
     let label = text(title.to_string())
-        .font(saola_theme::convert::ui_font(theme))
-        .size(theme.typography.size.body)
-        .color(theme.on_paper.primary.into_iced());
+        .font(midgard::convert::ui_font(theme))
+        .size(theme.typography.role(TypeRole::BodyStrong).size)
+        .color(theme.ground(Chrome::Window).text.primary.into_iced());
 
     let close = button(
         text("Close")
-            .font(saola_theme::convert::ui_font(theme))
-            .size(theme.typography.size.secondary),
+            .font(midgard::convert::ui_font(theme))
+            .size(theme.typography.role(TypeRole::Secondary).size),
     )
-    .style(saola_theme::style::button::bare(theme, Surface::Paper))
+    .style(midgard::style::button::bare(theme, Chrome::Window))
     .on_press(Message::ClosePressed);
 
     let bar = row![label, Space::new().width(Length::Fill), close]
@@ -1294,9 +1291,9 @@ fn header(theme: &Theme, title: &str) -> Element<'static, Message> {
 /// same "this is a label, not content" signal on its own.
 fn section_label(theme: &Theme, label: &str) -> Element<'static, Message> {
     text(label.to_uppercase())
-        .font(saola_theme::convert::mono_font_medium(theme))
-        .size(theme.typography.size.label)
-        .color(theme.on_paper.tertiary.into_iced())
+        .font(midgard::convert::mono_font_medium(theme))
+        .size(theme.typography.role(TypeRole::Label).size)
+        .color(theme.ground(Chrome::Window).text.tertiary.into_iced())
         .into()
 }
 
@@ -1322,8 +1319,8 @@ where
         let is_selected = value == selected;
         let content = container(
             text(label)
-                .font(saola_theme::convert::ui_font(theme))
-                .size(theme.typography.size.secondary),
+                .font(midgard::convert::ui_font(theme))
+                .size(theme.typography.role(TypeRole::Secondary).size),
         )
         // Teaching note: `button` does no alignment of its own in iced 0.14
         // — `iced_core::layout::padded` places the content flush at
@@ -1348,13 +1345,10 @@ where
                     bottom: 0.0,
                     left: theme.sizes.island_gap,
                 })
-                .style(saola_theme::style::segmented::segment(
+                .style(midgard::style::segmented::segment(
                     theme,
-                    Surface::Paper,
-                    // The app window's own controls are `Chrome::Window` —
-                    // visually a no-op on `Surface::Paper` (the two chromes
-                    // are identical there), the correct variant if an ink
-                    // app-window mode ever ships.
+                    // The app window's own controls are `Chrome::Window`;
+                    // `Chrome::Shell` would draw them for a dark ground.
                     Chrome::Window,
                     is_selected,
                 ))
@@ -1364,7 +1358,7 @@ where
 
     container(track)
         .padding(theme.sizes.segment_inset)
-        .style(saola_theme::style::segmented::track(theme, Surface::Paper))
+        .style(midgard::style::segmented::track(theme, Chrome::Window))
         .into()
 }
 
@@ -1372,11 +1366,11 @@ fn cursor_toggle(theme: &Theme, cursor: bool) -> Element<'static, Message> {
     row![
         toggler(cursor)
             .on_toggle(Message::CursorToggled)
-            .style(saola_theme::style::toggles::toggler(theme, Surface::Paper)),
+            .style(midgard::style::toggles::toggler(theme, Chrome::Window)),
         text("Include cursor")
-            .font(saola_theme::convert::ui_font_regular(theme))
-            .size(theme.typography.size.secondary)
-            .color(theme.on_paper.primary.into_iced()),
+            .font(midgard::convert::ui_font_regular(theme))
+            .size(theme.typography.role(TypeRole::Secondary).size)
+            .color(theme.ground(Chrome::Window).text.primary.into_iced()),
     ]
     .spacing(theme.sizes.pill_gap)
     .align_y(Center)
@@ -1396,8 +1390,8 @@ fn capture_button(
 
     let content = container(
         text(label)
-            .font(saola_theme::convert::ui_font(theme))
-            .size(theme.typography.size.body),
+            .font(midgard::convert::ui_font(theme))
+            .size(theme.typography.role(TypeRole::BodyStrong).size),
     )
     .width(Length::Fill)
     .align_x(Center)
@@ -1407,7 +1401,7 @@ fn capture_button(
     button(content)
         .width(Length::Fill)
         .height(Length::Fixed(theme.sizes.hit_target_touch))
-        .style(saola_theme::style::button::active(theme, Surface::Paper))
+        .style(midgard::style::button::active(theme, Chrome::Window))
         .on_press_maybe((!busy && connected).then_some(Message::Capture))
         .into()
 }
@@ -1425,8 +1419,8 @@ fn secondary_button(
 ) -> Element<'static, Message> {
     let content = container(
         text(label.to_string())
-            .font(saola_theme::convert::ui_font_regular(theme))
-            .size(theme.typography.size.secondary),
+            .font(midgard::convert::ui_font_regular(theme))
+            .size(theme.typography.role(TypeRole::Secondary).size),
     )
     .align_x(Center)
     .align_y(Center)
@@ -1435,14 +1429,8 @@ fn secondary_button(
     button(content)
         .height(Length::Fixed(theme.sizes.hit_target_bar))
         // `Chrome::Window`: this button lives inside the app window, not
-        // shell chrome. A no-op on `Surface::Paper` today (the two chromes
-        // are identical there) — the correct variant if an ink app-window
-        // mode ever ships.
-        .style(saola_theme::style::button::rest(
-            theme,
-            Surface::Paper,
-            Chrome::Window,
-        ))
+        // shell chrome, whose ground is dark.
+        .style(midgard::style::button::rest(theme, Chrome::Window))
         .on_press_maybe(enabled.then_some(on_press).flatten())
         .into()
 }
@@ -1450,14 +1438,10 @@ fn secondary_button(
 fn history_back_row(theme: &Theme) -> Element<'static, Message> {
     let back = button(
         text("← Back")
-            .font(saola_theme::convert::ui_font_regular(theme))
-            .size(theme.typography.size.secondary),
+            .font(midgard::convert::ui_font_regular(theme))
+            .size(theme.typography.role(TypeRole::Secondary).size),
     )
-    .style(saola_theme::style::button::rest(
-        theme,
-        Surface::Paper,
-        Chrome::Window,
-    ))
+    .style(midgard::style::button::rest(theme, Chrome::Window))
     .on_press(Message::HistoryClosed);
 
     container(back)
@@ -1480,9 +1464,9 @@ fn feedback_view(theme: &Theme, feedback: &Result<String, String>) -> Element<'s
 
 fn hint_view(theme: &Theme, message: &str) -> Element<'static, Message> {
     text(message.to_string())
-        .font(saola_theme::convert::ui_font_regular(theme))
-        .size(theme.typography.size.secondary)
-        .color(theme.on_paper.secondary.into_iced())
+        .font(midgard::convert::ui_font_regular(theme))
+        .size(theme.typography.role(TypeRole::Secondary).size)
+        .color(theme.ground(Chrome::Window).text.secondary.into_iced())
         .into()
 }
 
@@ -1493,9 +1477,9 @@ fn hint_view(theme: &Theme, message: &str) -> Element<'static, Message> {
 /// through `editor::EditorState::view` instead; this is not that view.
 fn editor_error_view(theme: &Theme, path: &Path, err: &str) -> Element<'static, Message> {
     let caption = text(path.display().to_string())
-        .font(saola_theme::convert::mono_font(theme))
-        .size(theme.typography.size.meta)
-        .color(theme.on_paper.tertiary.into_iced());
+        .font(midgard::convert::mono_font(theme))
+        .size(theme.typography.role(TypeRole::Meta).size)
+        .color(theme.ground(Chrome::Window).text.tertiary.into_iced());
 
     let message = hint_view(theme, &format!("Could not open this image: {err}"));
 
@@ -1633,7 +1617,7 @@ mod tests {
 
     #[test]
     fn window_height_is_taller_than_the_header_alone() {
-        let theme = Theme::saola();
+        let theme = classic_theme();
         assert!(window_height(&theme) > theme.sizes.window_header);
     }
 
@@ -1641,7 +1625,7 @@ mod tests {
 
     #[test]
     fn editor_window_size_is_wider_than_the_main_popover() {
-        let theme = Theme::saola();
+        let theme = classic_theme();
         let size = editor_window_size(&theme);
         assert!(size.width > theme.sizes.popover_width);
         assert!(size.height > theme.sizes.window_header);

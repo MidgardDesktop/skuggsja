@@ -113,7 +113,8 @@ use std::sync::Arc;
 
 use iced::widget::{button, canvas, column, container, image, row, scrollable, text, text_input};
 use iced::{mouse, Center, Element, Length, Padding, Point, Rectangle, Size, Task};
-use saola_theme::{Chrome, ColorExt, Surface, Theme};
+use midgard::theme::TypeRole;
+use midgard::{Chrome, ColorExt, Theme};
 
 use crate::capture::{Frame, PixelRect};
 use crate::config::ImageFormat;
@@ -151,7 +152,7 @@ const SELECT_TOLERANCE: f32 = 6.0;
 const MIN_STROKE_RADIUS: f32 = 0.5;
 
 /// A numbered-step badge's disc radius, image-space px. Not a
-/// `saola-theme` token — the same "a drawing tool's own parameter, not an
+/// `libmidgard` token — the same "a drawing tool's own parameter, not an
 /// interface control's size" posture as [`StrokeWidth::pixels`] and
 /// `modules::overlay`'s own `EDGE_SNAP_DISTANCE`/`MIN_SELECTION` (see
 /// AGENTS.md's design-language gaps section, which this stage extends
@@ -173,7 +174,7 @@ const BLUR_RADIUS_PX: u32 = 14;
 const PIXELATE_BLOCK_PX: u32 = 18;
 
 /// The export panel's quality field width — a layout parameter for one
-/// small numeric `text_input`, not a `saola-theme` size token (the same
+/// small numeric `text_input`, not a `libmidgard` size token (the same
 /// "not everything with a number is a design-system value" posture as
 /// [`STEP_BADGE_RADIUS`] above).
 const QUALITY_FIELD_WIDTH: f32 = 120.0;
@@ -432,7 +433,7 @@ impl AnnotationColor {
         }
     }
 
-    fn resolve(self, palette: ColorPalette) -> saola_theme::tokens::Color {
+    fn resolve(self, palette: ColorPalette) -> midgard::theme::Color {
         match self {
             AnnotationColor::Terracotta => palette.terracotta,
             AnnotationColor::Ink => palette.ink,
@@ -442,25 +443,25 @@ impl AnnotationColor {
 }
 
 /// The three real token colors a [`Shape`] can be painted in, resolved once
-/// from `saola_theme::Theme::saola()` at the GUI edge ([`EditorState::new`])
+/// from the theme's window ground at the GUI edge ([`EditorState::new`])
 /// and threaded through as plain `Copy` data from there on. Every pure
 /// function below this line — [`compose`], every `paint_*` — takes a
 /// `ColorPalette`, never a `Theme`, which is what lets their tests build a
 /// synthetic palette with arbitrary colors and assert exact output bytes
-/// with zero dependency on `saola-theme` at all.
+/// with zero dependency on `libmidgard`'s theme at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    pub terracotta: saola_theme::tokens::Color,
-    pub ink: saola_theme::tokens::Color,
-    pub ivory: saola_theme::tokens::Color,
+    pub terracotta: midgard::theme::Color,
+    pub ink: midgard::theme::Color,
+    pub ivory: midgard::theme::Color,
 }
 
 impl ColorPalette {
     fn from_theme(theme: &Theme) -> Self {
         ColorPalette {
-            terracotta: theme.palette.accent,
-            ink: theme.palette.ink,
-            ivory: theme.palette.paper,
+            terracotta: theme.ground(Chrome::Window).interaction.active,
+            ink: theme.ground(Chrome::Window).text.primary,
+            ivory: theme.ground(Chrome::Window).surface.base,
         }
     }
 }
@@ -488,7 +489,7 @@ impl StrokeWidth {
         }
     }
 
-    /// Image-space pixels. Deliberately not a `saola-theme` token — like
+    /// Image-space pixels. Deliberately not a `libmidgard` token — like
     /// `modules::overlay`'s `EDGE_SNAP_DISTANCE`/`MIN_SELECTION`, this is a
     /// drawing-tool parameter, not an interface control's size.
     fn pixels(self) -> f32 {
@@ -528,10 +529,10 @@ impl TextSizeStop {
 }
 
 /// The logical-pixel sizes [`TextSizeStop`] resolves to — three existing
-/// entries from `saola_theme::Theme::typography.size`
+/// sizes from the theme's type roles
 /// (`ColorPalette::from_theme`'s sibling for text size), not a bespoke
 /// scale: `body` is the smallest named size still comfortably legible
-/// pasted onto a screenshot, `section_heading` a mid callout, and
+/// pasted onto a screenshot, `section` a mid callout, and
 /// `screen_title` — the scale's largest named stop — a banner-sized label.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TextSizeScale {
@@ -543,9 +544,9 @@ struct TextSizeScale {
 impl TextSizeScale {
     fn from_theme(theme: &Theme) -> Self {
         TextSizeScale {
-            small: theme.typography.size.body,
-            medium: theme.typography.size.section_heading,
-            large: theme.typography.size.screen_title,
+            small: theme.typography.role(TypeRole::BodyStrong).size,
+            medium: theme.typography.role(TypeRole::Section).size,
+            large: theme.typography.role(TypeRole::Title).size,
         }
     }
 
@@ -589,7 +590,7 @@ impl TextSizeScale {
 ///
 /// **Stage 15 additions**: `Text`'s `position` is its **top-left** corner
 /// (the same top-left-anchored convention `Rectangle`/`Ellipse` already use
-/// for their own `rect`), matching how `saola-theme`'s own `text` widgets
+/// for their own `rect`), matching how `libmidgard`'s own `text` widgets
 /// anchor by default; `Step`'s `position` is its disc's **center** (badges
 /// read more naturally click-centers-the-dot than click-is-the-corner).
 #[derive(Debug, Clone, PartialEq)]
@@ -1410,7 +1411,7 @@ impl EditorModel {
 
 /// Paints every annotation over a copy of `base`'s pixels and returns the
 /// composed [`Frame`]. `base` itself is never mutated. `font_family` is the
-/// theme's UI face (`saola_theme::Theme::typography.family_ui`, "IBM Plex
+/// theme's UI face (`typography.families.ui`, "IBM Plex
 /// Sans" in the built-in theme) — threaded through to [`paint_shape`]'s
 /// Text/Step arms, the only two that need a font at all.
 fn compose(
@@ -1536,7 +1537,7 @@ fn blend_pixel(
     height: u32,
     x: i32,
     y: i32,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
 ) {
     if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
         return;
@@ -1577,7 +1578,7 @@ fn paint_segment_capsule(
     a: Point,
     b: Point,
     radius: f32,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
 ) {
     if radius <= 0.0 {
         return;
@@ -1602,7 +1603,7 @@ fn fill_circle(
     height: u32,
     center: Point,
     radius: f32,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
 ) {
     if radius <= 0.0 {
         return;
@@ -1630,7 +1631,7 @@ fn paint_polyline(
     width: u32,
     height: u32,
     points: &[Point],
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
     stroke_width: f32,
 ) {
     let radius = (stroke_width / 2.0).max(MIN_STROKE_RADIUS);
@@ -1654,7 +1655,7 @@ fn paint_rect_outline(
     width: u32,
     height: u32,
     rect: Rectangle,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
     stroke_width: f32,
 ) {
     let stroke = stroke_width.max(MIN_STROKE_RADIUS * 2.0);
@@ -1682,7 +1683,7 @@ fn paint_ellipse_outline(
     width: u32,
     height: u32,
     rect: Rectangle,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
     stroke_width: f32,
 ) {
     let radius_x = (rect.width / 2.0).max(MIN_STROKE_RADIUS);
@@ -1729,7 +1730,7 @@ fn paint_arrow(
     height: u32,
     start: Point,
     end: Point,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
     stroke_width: f32,
 ) {
     let radius = (stroke_width / 2.0).max(MIN_STROKE_RADIUS);
@@ -1776,7 +1777,7 @@ fn fill_triangle(
     a: Point,
     b: Point,
     c: Point,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
 ) {
     let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
     let max_x = (a.x.max(b.x).max(c.x).ceil() as i32).min(width as i32);
@@ -1809,7 +1810,7 @@ fn fill_triangle(
 // Redaction kernels — Blur/Pixelate, run once per drag (see
 // `EditorModel::apply_redaction`), pure `&mut [u8]` operations exactly like
 // the `paint_*` functions above, and unit-tested the same way with small
-// synthetic buffers. Neither kernel touches `saola-theme` or any color
+// synthetic buffers. Neither kernel touches `libmidgard` or any color
 // token — a redaction transforms existing pixels, it doesn't paint new ones.
 // ---------------------------------------------------------------------
 
@@ -2086,7 +2087,7 @@ struct TextRasterRequest<'a> {
     content: &'a str,
     family: &'a str,
     size_px: f32,
-    color: saola_theme::tokens::Color,
+    color: midgard::theme::Color,
     position: Point,
     align: TextRasterAlign,
 }
@@ -2162,7 +2163,7 @@ fn raster_text(buf: &mut [u8], width: u32, height: u32, request: TextRasterReque
             return;
         }
         let alpha = (u32::from(coverage) * u32::from(color.a)) / 255;
-        let paint = saola_theme::tokens::Color {
+        let paint = midgard::theme::Color {
             r: pr,
             g: pg,
             b: pb,
@@ -2360,7 +2361,7 @@ impl EditorState {
             model,
             path: path.to_path_buf(),
             palette: ColorPalette::from_theme(theme),
-            text_font_family: theme.typography.family_ui.clone(),
+            text_font_family: theme.typography.families.ui.clone(),
             text_sizes,
             webp_quality,
             export_format: default_format,
@@ -2701,10 +2702,10 @@ impl EditorState {
                 Message::TextSizeSelected,
             );
             let content_field = text_input("Text…", content)
-                .font(saola_theme::convert::ui_font_regular(theme))
-                .size(theme.typography.size.secondary)
+                .font(midgard::convert::ui_font_regular(theme))
+                .size(theme.typography.role(TypeRole::Secondary).size)
                 .on_input(Message::TextContentChanged)
-                .style(saola_theme::style::text_input::rest(theme, Surface::Paper))
+                .style(midgard::style::text_input::rest(theme, Chrome::Window))
                 .width(Length::Fill);
             rows = rows.push(
                 row![content_field, sizes]
@@ -2734,8 +2735,8 @@ impl EditorState {
             selected: self.model.selected(),
             interaction: self.model.interaction_snapshot(),
             palette: self.palette,
-            accent: theme.palette.accent.into_iced(),
-            text_font: saola_theme::convert::ui_font(theme),
+            accent: theme.ground(Chrome::Window).interaction.active.into_iced(),
+            text_font: midgard::convert::ui_font(theme),
             last_pointer: self.model.pointer,
             dash_segments: [
                 theme.sizes.selection_dash_fill,
@@ -2752,21 +2753,21 @@ impl EditorState {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(theme.sizes.popover_padding)
-        .style(saola_theme::style::container::tile(theme, Surface::Paper))
+        .style(midgard::style::container::tile(theme, Chrome::Window))
         .into()
     }
 
     fn footer_view(&self, theme: &Theme) -> Element<'static, Message> {
         let path_caption = text(self.path.display().to_string())
-            .font(saola_theme::convert::mono_font(theme))
-            .size(theme.typography.size.meta)
-            .color(theme.on_paper.tertiary.into_iced());
+            .font(midgard::convert::mono_font(theme))
+            .size(theme.typography.role(TypeRole::Meta).size)
+            .color(theme.ground(Chrome::Window).text.tertiary.into_iced());
 
         let save_as_field = text_input("Save as…", &self.save_as_path)
-            .font(saola_theme::convert::mono_font(theme))
-            .size(theme.typography.size.secondary)
+            .font(midgard::convert::mono_font(theme))
+            .size(theme.typography.role(TypeRole::Code).size)
             .on_input(Message::SaveAsPathChanged)
-            .style(saola_theme::style::text_input::rest(theme, Surface::Paper))
+            .style(midgard::style::text_input::rest(theme, Chrome::Window))
             .width(Length::Fill);
 
         let save = action_button(
@@ -2809,10 +2810,10 @@ impl EditorState {
             Message::ExportFormatSelected,
         );
         let quality_field = text_input("Quality 1-100", &self.export_quality_text)
-            .font(saola_theme::convert::mono_font(theme))
-            .size(theme.typography.size.secondary)
+            .font(midgard::convert::mono_font(theme))
+            .size(theme.typography.role(TypeRole::Code).size)
             .on_input(Message::ExportQualityChanged)
-            .style(saola_theme::style::text_input::rest(theme, Surface::Paper))
+            .style(midgard::style::text_input::rest(theme, Chrome::Window))
             .width(Length::Fixed(QUALITY_FIELD_WIDTH));
 
         // Same `align_y(Center)` reasoning as the toolbar above, and it bites
@@ -2840,9 +2841,9 @@ impl EditorState {
             };
             lines = lines.push(
                 text(message)
-                    .font(saola_theme::convert::ui_font_regular(theme))
-                    .size(theme.typography.size.secondary)
-                    .color(theme.on_paper.secondary.into_iced()),
+                    .font(midgard::convert::ui_font_regular(theme))
+                    .size(theme.typography.role(TypeRole::Secondary).size)
+                    .color(theme.ground(Chrome::Window).text.secondary.into_iced()),
             );
         }
 
@@ -2851,7 +2852,7 @@ impl EditorState {
         // theme and paints over `container::window`'s rounded corner.
         scrollable(lines.padding(theme.sizes.popover_padding))
             .width(Length::Fill)
-            .style(saola_theme::style::scrollable::rest(theme, Surface::Paper))
+            .style(midgard::style::scrollable::rest(theme, Chrome::Window))
             .into()
     }
 }
@@ -2894,8 +2895,8 @@ fn action_button(
     let content = || {
         container(
             text(label)
-                .font(saola_theme::convert::ui_font(theme))
-                .size(theme.typography.size.secondary),
+                .font(midgard::convert::ui_font(theme))
+                .size(theme.typography.role(TypeRole::Secondary).size),
         )
         .align_y(Center)
         .height(Length::Fill)
@@ -2911,7 +2912,7 @@ fn action_button(
         button(content())
             .height(height)
             .padding(padding)
-            .style(saola_theme::style::button::active(theme, Surface::Paper))
+            .style(midgard::style::button::active(theme, Chrome::Window))
             .on_press_maybe(message)
             .into()
     } else {
@@ -2919,14 +2920,8 @@ fn action_button(
             .height(height)
             .padding(padding)
             // `Chrome::Window`: this toolbar lives inside the editor's app
-            // window, not shell chrome. A no-op on `Surface::Paper` today
-            // (the two chromes are identical there) — the correct variant
-            // if an ink app-window mode ever ships.
-            .style(saola_theme::style::button::rest(
-                theme,
-                Surface::Paper,
-                Chrome::Window,
-            ))
+            // window, not shell chrome, whose ground is dark.
+            .style(midgard::style::button::rest(theme, Chrome::Window))
             .on_press_maybe(message)
             .into()
     }
@@ -2954,8 +2949,8 @@ where
         let is_selected = value == selected;
         let content = container(
             text(label)
-                .font(saola_theme::convert::ui_font(theme))
-                .size(theme.typography.size.secondary),
+                .font(midgard::convert::ui_font(theme))
+                .size(theme.typography.role(TypeRole::Secondary).size),
         )
         // `button` does no alignment of its own in iced 0.14 (it places its
         // content flush at the padding origin), so the label is centred by
@@ -2974,9 +2969,8 @@ where
                     bottom: 0.0,
                     left: theme.sizes.island_gap,
                 })
-                .style(saola_theme::style::segmented::segment(
+                .style(midgard::style::segmented::segment(
                     theme,
-                    Surface::Paper,
                     // `Chrome::Window` — see `action_button`'s own note.
                     Chrome::Window,
                     is_selected,
@@ -2987,7 +2981,7 @@ where
 
     container(track)
         .padding(theme.sizes.segment_inset)
-        .style(saola_theme::style::segmented::track(theme, Surface::Paper))
+        .style(midgard::style::segmented::track(theme, Chrome::Window))
         .into()
 }
 
@@ -3349,8 +3343,7 @@ fn draw_arrowhead(
 /// language. `dash_segments` is `modules::overlay`'s own
 /// `[sizes.selection_dash_fill, sizes.selection_dash_gap]`, passed in from
 /// [`EditorCanvas`] rather than hardcoded a second time now that a real
-/// token exists for it (was a locally re-derived `[6.0, 4.0]` before
-/// saola-theme v0.15.0 upstreamed the pattern).
+/// token exists for it.
 fn draw_selection_highlight(
     frame: &mut canvas::Frame,
     fit: FitTransform,
@@ -3386,7 +3379,7 @@ fn draw_selection_highlight(
 /// directly (four bands around the transformed rectangle) rather than
 /// transforming per-pixel — cheaper, and this surface's dimming amount is
 /// the plain accent color at low opacity rather than a theme scrim token,
-/// since `scrims.capture` is specified for the full-output capture overlay,
+/// since `scrim.capture` is specified for the full-output capture overlay,
 /// not a windowed editor's canvas (a genuine gap this stage didn't upstream —
 /// see the Stage 14 handoff).
 fn draw_region_dimming(
@@ -3485,6 +3478,15 @@ pub enum Message {
 mod tests {
     use super::*;
 
+    /// "Ink" and "Ivory" are names the user picks in the toolbar, so they must
+    /// stay the dark and the light one whatever roles the theme calls them.
+    #[test]
+    fn annotation_ink_is_dark_and_ivory_is_light() {
+        let palette = ColorPalette::from_theme(&crate::modules::classic_theme());
+        assert_eq!(palette.ink, midgard::theme::Color::rgb(0x0C, 0x0A, 0x00));
+        assert_eq!(palette.ivory, midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0));
+    }
+
     fn point(x: f32, y: f32) -> Point {
         Point::new(x, y)
     }
@@ -3505,9 +3507,9 @@ mod tests {
 
     fn test_palette() -> ColorPalette {
         ColorPalette {
-            terracotta: saola_theme::tokens::Color::rgb(0xC6, 0x71, 0x39),
-            ink: saola_theme::tokens::Color::rgb(0x0C, 0x0A, 0x00),
-            ivory: saola_theme::tokens::Color::rgb(0xFF, 0xFF, 0xF0),
+            terracotta: midgard::theme::Color::rgb(0xC6, 0x71, 0x39),
+            ink: midgard::theme::Color::rgb(0x0C, 0x0A, 0x00),
+            ivory: midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0),
         }
     }
 
@@ -3969,36 +3971,15 @@ mod tests {
     #[test]
     fn blend_pixel_out_of_bounds_is_a_no_op() {
         let mut buf = vec![0u8; 4 * 2 * 2];
-        blend_pixel(
-            &mut buf,
-            2,
-            2,
-            -1,
-            0,
-            saola_theme::tokens::Color::rgb(255, 0, 0),
-        );
-        blend_pixel(
-            &mut buf,
-            2,
-            2,
-            5,
-            5,
-            saola_theme::tokens::Color::rgb(255, 0, 0),
-        );
+        blend_pixel(&mut buf, 2, 2, -1, 0, midgard::theme::Color::rgb(255, 0, 0));
+        blend_pixel(&mut buf, 2, 2, 5, 5, midgard::theme::Color::rgb(255, 0, 0));
         assert_eq!(buf, vec![0u8; 16]);
     }
 
     #[test]
     fn blend_pixel_opaque_color_overwrites() {
         let mut buf = vec![0u8; 4 * 2 * 2];
-        blend_pixel(
-            &mut buf,
-            2,
-            2,
-            1,
-            1,
-            saola_theme::tokens::Color::rgb(10, 20, 30),
-        );
+        blend_pixel(&mut buf, 2, 2, 1, 1, midgard::theme::Color::rgb(10, 20, 30));
         assert_eq!(&buf[12..16], &[10, 20, 30, 255]);
     }
 
@@ -4011,7 +3992,7 @@ mod tests {
             2,
             0,
             0,
-            saola_theme::tokens::Color::rgba(0, 0, 0, 128),
+            midgard::theme::Color::rgba(0, 0, 0, 128),
         );
         // Halfway between black (the paint) and white (the background).
         assert!(buf[0] > 100 && buf[0] < 155);
@@ -4023,7 +4004,7 @@ mod tests {
     fn paint_segment_capsule_colors_the_line_and_leaves_far_pixels_alone() {
         let (w, h) = (20, 5);
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let color = saola_theme::tokens::Color::rgb(200, 100, 50);
+        let color = midgard::theme::Color::rgb(200, 100, 50);
         paint_segment_capsule(
             &mut buf,
             w,
@@ -4047,7 +4028,7 @@ mod tests {
     fn paint_rect_outline_colors_the_border_and_not_the_interior() {
         let (w, h) = (20, 20);
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let color = saola_theme::tokens::Color::rgb(255, 0, 0);
+        let color = midgard::theme::Color::rgb(255, 0, 0);
         paint_rect_outline(&mut buf, w, h, rect(2.0, 2.0, 16.0, 16.0), color, 2.0);
 
         // Just inside the top-left corner: on the border.
@@ -4063,7 +4044,7 @@ mod tests {
     fn paint_ellipse_outline_rings_and_does_not_fill_the_center() {
         let (w, h) = (30, 30);
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let color = saola_theme::tokens::Color::rgb(0, 255, 0);
+        let color = midgard::theme::Color::rgb(0, 255, 0);
         paint_ellipse_outline(&mut buf, w, h, rect(5.0, 5.0, 20.0, 20.0), color, 2.0);
 
         let center_index = (15 * w as usize + 15) * 4;
@@ -4078,7 +4059,7 @@ mod tests {
     fn paint_arrow_colors_the_shaft_and_the_head() {
         let (w, h) = (40, 10);
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let color = saola_theme::tokens::Color::rgb(1, 2, 3);
+        let color = midgard::theme::Color::rgb(1, 2, 3);
         paint_arrow(
             &mut buf,
             w,
@@ -4104,7 +4085,7 @@ mod tests {
     fn paint_arrow_degenerate_length_paints_a_dot_not_nothing() {
         let (w, h) = (10, 10);
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let color = saola_theme::tokens::Color::rgb(9, 9, 9);
+        let color = midgard::theme::Color::rgb(9, 9, 9);
         paint_arrow(
             &mut buf,
             w,

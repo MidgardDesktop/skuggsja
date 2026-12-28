@@ -38,3 +38,35 @@ pub mod picker;
 pub mod recorder;
 pub mod toast;
 pub mod tray;
+
+use midgard::theme::Mode;
+use midgard::Theme;
+
+/// The one theme both processes draw with: Classic in light mode, which is a
+/// dark ground for shell chrome (`Chrome::Shell`) and an ivory one for windows
+/// (`Chrome::Window`).
+///
+/// Always call this, never `Theme::default()`: the library's default is Index,
+/// a different look.
+pub fn classic_theme() -> Theme {
+    Theme::classic(Mode::Light)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use midgard::theme::Color;
+    use midgard::Chrome;
+
+    #[test]
+    fn shell_chrome_is_dark_and_app_windows_are_ivory() {
+        let theme = classic_theme();
+        let ink = Color::rgb(0x0C, 0x0A, 0x00);
+        let ivory = Color::rgb(0xFF, 0xFF, 0xF0);
+
+        let shell = theme.ground(Chrome::Shell);
+        assert_eq!((shell.surface.base, shell.text.primary), (ink, ivory));
+        let window = theme.ground(Chrome::Window);
+        assert_eq!((window.surface.base, window.text.primary), (ivory, ink));
+    }
+}
