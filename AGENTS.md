@@ -388,8 +388,8 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > *immediately* on release (no Crop-style Apply step — see
 > `EditorModel::apply_redaction`'s doc comment for exactly why that
 > asymmetry is deliberate) by replacing the affected rectangle's pixels
-> **in `self.canvas` itself** via a new pure kernel
-> (`pixelate_region`/`blur_region`, `src/modules/editor.rs`) and pushing one
+> **in `self.canvas` itself** via a pure function
+> (`cover_region`, `src/modules/editor.rs`) and pushing one
 > undo snapshot — satisfying PLAN.md's task 3 literally: "stay editable
 > in-session via the undo stack" is the *only* in-session reversibility
 > promised, and it's what a `Snapshot` already gives every other action.
@@ -399,33 +399,21 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > translucent shape on top of it, the original content in that rectangle
 > exists nowhere after the mutation except in an in-memory `Snapshot` on the
 > undo stack — never written to disk, gone when the process exits or the
-> stack is pushed past. `pixelate_region` mosaics each block to its average
-> color; `blur_region` is a two-pass **separable box blur using an `O(1)`-
-> per-pixel sliding window** (`box_blur_axis` — the window's running sum is
-> updated by one subtraction and one addition per pixel, so a larger
-> `BLUR_RADIUS_PX` costs more padding, not more per-pixel work), sourced
-> from a padded copy of the region so edge pixels blend with real
-> neighboring content rather than a synthetic clamp at the drag rectangle's
-> own boundary. **Kernel performance, measured on this machine**: pixelate
-> is fast at any realistic scale (600×400 region on a 4K canvas: 377 µs
-> release / 10 ms dev); blur's typical cost is small (600×400: 7.8 ms
-> release / 121 ms dev) but its *worst case* — dragging Blur across an
-> entire 4K canvas, which nothing stops a user from doing — is real:
-> **361 ms in a `--release` build, 4.39 s in the dev build** `cargo run`
-> actually uses (Cargo.toml's own `[profile.dev.package."*"] opt-level = 3`
-> override optimizes *dependencies* but deliberately leaves this crate's own
-> code, including `blur_region`, at opt-level 0 — the same class of gap that
-> essay documents finding for WebP/PNG encoding in Stage 1). **This runs
-> synchronously on `EditorState::update`'s call stack**, not inside
-> `run_blocking`/`spawn_blocking` the way Save/Copy's `compose` call is — a
-> worst-case whole-canvas Blur drag would visibly stall the app window's
-> event loop for multiple seconds in a dev build. Recorded as open work for
-> whoever next touches this path, not fixed here: `EditorModel::released`
-> already returns a plain `bool` synchronously (mirrored by every other
-> `EditorModel` mutator, which is what keeps the whole model "pure data plus
-> pure functions, unit-tested" per this file's own testing rule), and moving
-> just the redaction kernel off that path without breaking that contract
-> needs real design, not a quick patch. **Export panel** (PLAN.md task 2):
+> stack is pushed past. **Since issue #36 the replacement is not computed
+> from the covered pixels either**: a program that guessed the font could match an average or a blur of the original against
+> every candidate text. `cover_region` never reads the picture. It draws
+> blocks (`random_blocks`) in shades between the palette's dark and light
+> color from a random seed, and Blur softens that pattern with a box blur
+> (`box_blur_axis`). The same seed must give the same pixels whatever was
+> covered, and the tests hold it to that, also through PNG and WebP. Never
+> take a color, an average or a seed from the covered area. The size of the
+> area still shows. **It runs synchronously on `EditorState::update`'s call
+> stack**, not inside `run_blocking`/`spawn_blocking` the way Save/Copy's
+> `compose` call is, so a Blur over a whole 4K picture still stalls the window
+> for a moment (3.5 s in a debug build; not measured in a release build).
+> Recorded as open work: `EditorModel::released` returns a plain `bool` synchronously, like every other `EditorModel`
+> mutator, and moving only this step off that path needs real design.
+> **Export panel** (PLAN.md task 2):
 > the footer grew a WebP/PNG format picker (`EditorState::export_format`,
 > independent of the loaded `capture.toml` default from that point on) and a
 > free-text quality field (`export_quality_text`, parsed by `parse_quality`
@@ -439,16 +427,14 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > hardcoded PNG regardless of it**, `copy_composed`'s own doc comment now
 > says so explicitly, preserving `storage.rs`'s "the clipboard always gets
 > PNG" rule byte for byte. **445 tests pass** (Stage 14: 418; +27, mostly
-> the redaction kernels tested on synthetic buffers — uniform-region
-> no-op, sharp-edge smoothing, "only pixels inside the rect change",
-> every boundary/degenerate case — plus the Text/Step model tests and
-> `parse_quality`). **`raster_text` is deliberately tested for
+> the redaction kernels tested on synthetic buffers, plus the Text/Step
+> model tests and `parse_quality`). **`raster_text` is deliberately tested for
 > not-panicking only, never for exact glyph output** — real glyph shapes
 > depend on which fonts are actually installed on whatever machine runs
 > `cargo test`, which this suite has no control over and shouldn't assert
 > against; see the module doc comment. **GUI interaction (typing a caption,
 > watching a Step badge render, dragging out a Blur/Pixelate rectangle and
-> watching the image actually blur) was not live-tested**, same unavoidable
+> watching the pattern replace the image) was not live-tested**, same unavoidable
 > reason as Stage 14 (no safe way to drive a plain `iced::application`
 > window's pointer/keyboard without Jordan present) — see the Stage 15
 > handoff for exactly what a human should check, now including "does the

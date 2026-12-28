@@ -163,14 +163,13 @@ const STEP_BADGE_RADIUS: f32 = 14.0;
 /// disc at the default radius above.
 const STEP_BADGE_FONT_RATIO: f32 = 1.05;
 
-/// The Blur tool's box-blur kernel radius, image-space px — same
-/// not-a-token posture as [`STEP_BADGE_RADIUS`]. See [`blur_region`]'s doc
-/// comment for why the *radius* doesn't change this kernel's asymptotic
-/// cost (it's an `O(1)`-per-pixel sliding window, not `O(radius)`).
-const BLUR_RADIUS_PX: u32 = 14;
-
-/// The Pixelate tool's mosaic block size, image-space px.
+/// The side of one block in the pattern that Pixelate and Blur cover an area
+/// with, image-space px — same not-a-token posture as [`STEP_BADGE_RADIUS`].
 const PIXELATE_BLOCK_PX: u32 = 18;
+
+/// How far Blur softens that pattern, image-space px. See [`box_blur_axis`]
+/// for why a larger radius does not cost more per pixel.
+const BLUR_RADIUS_PX: u32 = 14;
 
 /// The export panel's quality field width — a layout parameter for one
 /// small numeric `text_input`, not a `libmidgard` size token (the same
@@ -369,8 +368,8 @@ impl Tool {
     }
 }
 
-/// Which region kernel a [`Tool::Blur`]/[`Tool::Pixelate`] drag applies —
-/// see [`EditorModel::apply_redaction`].
+/// Which pattern a [`Tool::Blur`]/[`Tool::Pixelate`] drag covers the area with
+/// — see [`cover_region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RedactKind {
     Blur,
@@ -792,7 +791,7 @@ enum Interaction {
         current: Point,
     },
     /// Dragging out a Blur/Pixelate region. Unlike `Cropping`, there is no
-    /// pending/Apply step — [`EditorModel::released`] applies the kernel the
+    /// pending/Apply step — [`EditorModel::released`] covers the area the
     /// instant the drag ends (see [`EditorModel::apply_redaction`]'s doc
     /// comment for why).
     Redacting {
@@ -1158,7 +1157,10 @@ impl EditorModel {
     /// use this to decide whether the cached
     /// [`EditorState::display_handle`] needs rebuilding — the same signal
     /// `Self::apply_crop`'s `bool` return already gives its own caller.
-    pub fn released(&mut self, point: Point) -> bool {
+    ///
+    /// `palette` is only read by a Blur/Pixelate, for the colors of its
+    /// pattern.
+    pub fn released(&mut self, point: Point, palette: ColorPalette) -> bool {
         let point = clamp_to_canvas(point, self.width(), self.height());
         self.pointer = Some(point);
         self.track(point);
@@ -1210,7 +1212,7 @@ impl EditorModel {
             } => {
                 let rect = rect_from_corners(anchor, current);
                 if rect.width >= MIN_CROP_SIZE && rect.height >= MIN_CROP_SIZE {
-                    canvas_changed = self.apply_redaction(kind, rect);
+                    canvas_changed = self.apply_redaction(kind, rect, palette, random_seed());
                 }
                 // Too small to be a deliberate drag: discarded, same
                 // `MIN_CROP_SIZE`-gated leniency `Cropping` already gives a
@@ -1297,10 +1299,10 @@ impl EditorModel {
         self.interaction = Interaction::Idle;
     }
 
-    /// Applies a Blur/Pixelate kernel directly to `self.canvas`'s pixels
-    /// within `rect`, in image-space — **immediately**, on the same
-    /// `released()` call that ends the drag, with no separate Apply step
-    /// the way [`Self::apply_crop`] has one.
+    /// Covers `rect` (image-space) with a Blur/Pixelate pattern, directly in
+    /// `self.canvas`'s pixels — **immediately**, on the same `released()`
+    /// call that ends the drag, with no separate Apply step the way
+    /// [`Self::apply_crop`] has one.
     ///
     /// # Why this isn't Crop's two-step pattern (teaching note)
     ///
@@ -1316,41 +1318,42 @@ impl EditorModel {
     /// "stay editable in-session via the undo stack" — the undo stack, not
     /// select/move/delete and not a pending/apply dance.
     ///
-    /// # Why this destroys the original pixels for real (the redaction promise)
+    /// # What this promises, and what it does not
     ///
-    /// This is not a translucent shape drawn *over* the image at compose
-    /// time the way every other annotation is — if it were, the original
-    /// pixels would still be sitting right there in `self.canvas`,
-    /// recoverable by deleting the annotation or by anyone who obtained the
-    /// undo history. Instead, this method reads `self.canvas`'s pixels once,
-    /// **replaces** them in `rect` with the kernel's output, and stores the
-    /// result as the new `self.canvas`. From that point on, the original
-    /// content in `rect` exists only in the undo stack's earlier
-    /// `Snapshot` — which lives in this process's memory for this editing
-    /// session and is never written to disk. A Saved/Copied file, and any
-    /// later `Snapshot` once undo history is pruned or the process exits,
-    /// has no path back to the original pixels. That is CLAUDE.md's
-    /// Boundaries promise ("blur/pixelate must be irreversible in exported
-    /// files") made concrete: irreversibility is a property of what gets
-    /// written to disk, not of what a live, undo-capable editing session
-    /// remembers while it's still open.
+    /// Two things together keep the covered content out of a saved or copied
+    /// picture:
+    ///
+    /// - The pixels in `rect` are **replaced** in `self.canvas`, not drawn
+    ///   over at compose time the way an annotation is. The originals are then
+    ///   only in the undo stack's earlier `Snapshot`, which stays in this
+    ///   process's memory and is never written to disk.
+    /// - The replacement is **not computed from them**. [`cover_region`] draws
+    ///   a random pattern from `seed` and the theme's colors. An average or a
+    ///   blur of the original is not enough: someone who guesses the font can
+    ///   put every candidate text through the same steps and keep the one that
+    ///   matches.
+    ///
+    /// The place and size of `rect` still show, and with them roughly how long
+    /// a covered text was. The file the editor opened is not changed either,
+    /// unless the user saves over it.
     ///
     /// Returns `false` (nothing changed) if `rect` doesn't overlap the
     /// canvas at all — the same "no sensible answer" case
     /// [`crate::capture::Frame::crop`] already handles for the same reason.
-    fn apply_redaction(&mut self, kind: RedactKind, rect: Rectangle) -> bool {
+    fn apply_redaction(
+        &mut self,
+        kind: RedactKind,
+        rect: Rectangle,
+        palette: ColorPalette,
+        seed: u64,
+    ) -> bool {
         let width = self.canvas.width();
         let height = self.canvas.height();
         let Some(pixel_rect) = redact_pixel_rect(rect, width, height) else {
             return false;
         };
         let mut pixels = self.canvas.pixels().to_vec();
-        match kind {
-            RedactKind::Blur => blur_region(&mut pixels, width, height, pixel_rect, BLUR_RADIUS_PX),
-            RedactKind::Pixelate => {
-                pixelate_region(&mut pixels, width, height, pixel_rect, PIXELATE_BLOCK_PX)
-            }
-        }
+        cover_region(&mut pixels, width, height, pixel_rect, kind, palette, seed);
         let Some(new_frame) = Frame::new(width, height, self.canvas.scale(), pixels) else {
             return false;
         };
@@ -1821,17 +1824,20 @@ fn fill_triangle(
 }
 
 // ---------------------------------------------------------------------
-// Redaction kernels — Blur/Pixelate, run once per drag (see
+// Covering an area — Blur/Pixelate, run once per drag (see
 // `EditorModel::apply_redaction`), pure `&mut [u8]` operations exactly like
 // the `paint_*` functions above, and unit-tested the same way with small
-// synthetic buffers. Neither kernel touches `libmidgard` or any color
-// token — a redaction transforms existing pixels, it doesn't paint new ones.
+// synthetic buffers.
+//
+// The rule for everything in this section: nothing may read the picture.
+// `cover_region` is the only function here that is handed its pixels, and it
+// only writes to them.
 // ---------------------------------------------------------------------
 
 /// Clamps a (possibly sub-pixel, possibly partly off-canvas) view-space
 /// [`Rectangle`] into a [`PixelRect`] that is guaranteed to lie fully inside
-/// `0..width, 0..height` — the redaction-kernel counterpart to
-/// [`EditorModel::apply_crop`]'s own `pixel_rect` construction. Returns
+/// `0..width, 0..height`. It is rounded outwards, so a pixel the drag covers
+/// only in part is covered whole and no edge of a letter is left. Returns
 /// `None` if the rectangle doesn't overlap the canvas at all (matching
 /// `crate::capture::Frame::crop`'s own "no sensible answer" case).
 fn redact_pixel_rect(rect: Rectangle, width: u32, height: u32) -> Option<PixelRect> {
@@ -1844,148 +1850,141 @@ fn redact_pixel_rect(rect: Rectangle, width: u32, height: u32) -> Option<PixelRe
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
+    let (left, top) = (x0.floor() as u32, y0.floor() as u32);
     Some(PixelRect {
-        x: x0.round() as u32,
-        y: y0.round() as u32,
-        width: (x1 - x0).round().max(1.0) as u32,
-        height: (y1 - y0).round().max(1.0) as u32,
+        x: left,
+        y: top,
+        width: x1.ceil() as u32 - left,
+        height: y1.ceil() as u32 - top,
     })
 }
 
-/// Mosaics `rect` into `block_size`×`block_size` tiles, each replaced by the
-/// average color of the pixels it covers. `O(rect area)`: every pixel is
-/// read once (to accumulate its block's sum) and written once (the block's
-/// average), regardless of `block_size` — there's no per-block second pass
-/// over already-visited pixels.
-/// The per-channel average of `sum` over `count` samples, or `None` if
-/// `count` is zero (an empty block — only possible if `rect` clipped a
-/// block down to nothing, per [`pixelate_region`]'s own bounds checks).
-/// `checked_div` rather than a bare `if count > 0 { sum / count }` guard, so
-/// the "don't divide by zero" contract is visible in the type instead of
-/// relying on the caller reading the surrounding `if`.
-fn checked_average(sum: [u64; 4], count: u64) -> Option<[u8; 4]> {
-    Some([
-        sum[0].checked_div(count)? as u8,
-        sum[1].checked_div(count)? as u8,
-        sum[2].checked_div(count)? as u8,
-        sum[3].checked_div(count)? as u8,
-    ])
-}
-
-fn pixelate_region(buf: &mut [u8], width: u32, height: u32, rect: PixelRect, block_size: u32) {
-    let block_size = block_size.max(1);
-    let x_end = rect.x.saturating_add(rect.width).min(width);
-    let y_end = rect.y.saturating_add(rect.height).min(height);
-    let stride = width as usize * 4;
-
-    let mut block_y = rect.y;
-    while block_y < y_end {
-        let block_h = block_size.min(y_end - block_y);
-        let mut block_x = rect.x;
-        while block_x < x_end {
-            let block_w = block_size.min(x_end - block_x);
-
-            let mut sum = [0u64; 4];
-            let mut count = 0u64;
-            for y in block_y..block_y + block_h {
-                let row_start = y as usize * stride;
-                for x in block_x..block_x + block_w {
-                    let i = row_start + x as usize * 4;
-                    if let Some(pixel) = buf.get(i..i + 4) {
-                        sum[0] += u64::from(pixel[0]);
-                        sum[1] += u64::from(pixel[1]);
-                        sum[2] += u64::from(pixel[2]);
-                        sum[3] += u64::from(pixel[3]);
-                        count += 1;
-                    }
-                }
-            }
-
-            if let Some(average) = checked_average(sum, count) {
-                for y in block_y..block_y + block_h {
-                    let row_start = y as usize * stride;
-                    for x in block_x..block_x + block_w {
-                        let i = row_start + x as usize * 4;
-                        if let Some(pixel) = buf.get_mut(i..i + 4) {
-                            pixel.copy_from_slice(&average);
-                        }
-                    }
-                }
-            }
-            block_x += block_size;
-        }
-        block_y += block_size;
-    }
-}
-
-/// A separable box blur (horizontal pass then vertical pass, each an
-/// `O(1)`-per-pixel sliding window — see [`box_blur_axis`]) confined to
-/// `rect`, sourced from a **padded copy** of the region around it (expanded
-/// by `radius` on every side, clamped to the canvas) so pixels near `rect`'s
-/// edge blend with real neighboring content instead of a synthetic clamp at
-/// `rect`'s own boundary. Only pixels inside `rect` are written back —
-/// `buf` outside `rect` is untouched, unit-tested directly
-/// (`blur_only_touches_pixels_inside_the_rect`).
+/// A new seed for one redaction's pattern.
 ///
-/// `O(padded region area)` regardless of `radius`: [`box_blur_axis`]'s
-/// sliding window is the reason a larger [`BLUR_RADIUS_PX`] doesn't cost
-/// more per pixel, only a slightly larger padding border.
-fn blur_region(buf: &mut [u8], width: u32, height: u32, rect: PixelRect, radius: u32) {
-    let radius = radius.max(1);
-    let x0 = rect.x.min(width);
-    let y0 = rect.y.min(height);
-    let x1 = rect.x.saturating_add(rect.width).min(width);
-    let y1 = rect.y.saturating_add(rect.height).min(height);
-    if x1 <= x0 || y1 <= y0 {
+/// `RandomState` is what the standard library seeds its hash maps with: keys
+/// from the operating system's random source, different for every value made.
+/// Hashing nothing with it gives a random number without a new dependency.
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// SplitMix64: a small, well-known generator that turns one seed into a
+/// sequence of evenly spread numbers. It only has to look random. The pattern
+/// holds nothing to protect, so guessing the seed gives away nothing.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Replaces the pixels of `rect` with a random pattern: blocks in shades
+/// between the palette's dark and light color for Pixelate, and the same kind
+/// of blocks softened for Blur.
+///
+/// The result depends on `rect`, `kind`, `palette` and `seed` only. `buf` is
+/// written and never read, alpha included, so what was there cannot influence
+/// it (`a_covered_area_does_not_depend_on_the_picture`).
+fn cover_region(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: PixelRect,
+    kind: RedactKind,
+    palette: ColorPalette,
+    seed: u64,
+) {
+    let columns = rect.width.min(width.saturating_sub(rect.x));
+    let rows = rect.height.min(height.saturating_sub(rect.y));
+    if columns == 0 || rows == 0 {
         return;
     }
 
-    let sx0 = x0.saturating_sub(radius);
-    let sy0 = y0.saturating_sub(radius);
-    let sx1 = x1.saturating_add(radius).min(width);
-    let sy1 = y1.saturating_add(radius).min(height);
-    let src_w = sx1 - sx0;
-    let src_h = sy1 - sy0;
-    if src_w == 0 || src_h == 0 {
-        return;
+    let mut pattern = random_blocks(columns, rows, PIXELATE_BLOCK_PX, seed);
+    if kind == RedactKind::Blur {
+        let mut softened = vec![0u8; pattern.len()];
+        box_blur_axis(&pattern, &mut softened, columns, rows, BLUR_RADIUS_PX, true);
+        box_blur_axis(
+            &softened,
+            &mut pattern,
+            columns,
+            rows,
+            BLUR_RADIUS_PX,
+            false,
+        );
     }
 
-    let mut source = vec![0u8; src_w as usize * src_h as usize * 4];
-    let src_stride = src_w as usize * 4;
-    let buf_stride = width as usize * 4;
-    for row in 0..src_h {
-        let buf_start = (sy0 + row) as usize * buf_stride + sx0 as usize * 4;
-        let buf_end = buf_start + src_stride;
-        let dst_start = row as usize * src_stride;
-        if let Some(chunk) = buf.get(buf_start..buf_end) {
-            source[dst_start..dst_start + chunk.len()].copy_from_slice(chunk);
-        }
-    }
-
-    let mut horizontal = vec![0u8; source.len()];
-    box_blur_axis(&source, &mut horizontal, src_w, src_h, radius, true);
-    let mut blurred = vec![0u8; source.len()];
-    box_blur_axis(&horizontal, &mut blurred, src_w, src_h, radius, false);
-
-    for y in y0..y1 {
-        let src_row = (y - sy0) as usize;
-        let buf_row_start = y as usize * buf_stride;
-        for x in x0..x1 {
-            let src_col = (x - sx0) as usize;
-            let src_i = src_row * src_stride + src_col * 4;
-            let buf_i = buf_row_start + x as usize * 4;
-            if let (Some(pixel), Some(dest)) =
-                (blurred.get(src_i..src_i + 4), buf.get_mut(buf_i..buf_i + 4))
-            {
-                dest.copy_from_slice(pixel);
+    let shades = shades_between(palette.dark, palette.light);
+    let first_row = rect.y as usize * width as usize * 4;
+    let picture_rows = buf
+        .get_mut(first_row..)
+        .unwrap_or_default()
+        .chunks_exact_mut(width as usize * 4);
+    for (picture_row, pattern_row) in picture_rows.zip(pattern.chunks_exact(columns as usize)) {
+        let pixels = picture_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .skip(rect.x as usize);
+        for (pixel, shade) in pixels.zip(pattern_row) {
+            if let Some(color) = shades.get(usize::from(*shade)) {
+                pixel.copy_from_slice(color);
             }
         }
     }
 }
 
-/// One pass of a separable box blur, either along rows (`horizontal: true`)
-/// or columns (`horizontal: false`), edge-clamped (a sample past the
-/// image's edge repeats the edge pixel rather than reading black/garbage).
+/// A `width`×`height` pattern of square blocks, one byte per pixel, where each
+/// block has one random value: 0 stands for the dark color, 255 for the light
+/// one.
+fn random_blocks(width: u32, height: u32, block: u32, seed: u64) -> Vec<u8> {
+    let mut random = SplitMix64(seed);
+    let mut pattern = Vec::with_capacity(width as usize * height as usize);
+    let mut left = height;
+    while left > 0 {
+        let values: Vec<u8> = (0..width.div_ceil(block))
+            .map(|_| (random.next() >> 56) as u8)
+            .collect();
+        let row: Vec<u8> = values
+            .iter()
+            .flat_map(|value| std::iter::repeat_n(*value, block as usize))
+            .take(width as usize)
+            .collect();
+        let rows = block.min(left);
+        for _ in 0..rows {
+            pattern.extend_from_slice(&row);
+        }
+        left -= rows;
+    }
+    pattern
+}
+
+/// The 256 even steps from `dark` to `light`, as opaque RGBA pixels.
+fn shades_between(dark: midgard::theme::Color, light: midgard::theme::Color) -> [[u8; 4]; 256] {
+    std::array::from_fn(|step| {
+        let share = step as f32 / 255.0;
+        let mix =
+            |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * share).round() as u8;
+        [
+            mix(dark.r, light.r),
+            mix(dark.g, light.g),
+            mix(dark.b, light.b),
+            255,
+        ]
+    })
+}
+
+/// One pass of a separable box blur over a pattern with one byte per pixel,
+/// either along rows (`horizontal: true`) or columns (`horizontal: false`),
+/// edge-clamped (a sample past the edge repeats the edge value).
 /// A sliding window — each output pixel updates the running sum by
 /// subtracting the sample that just left the window and adding the one that
 /// just entered, so the whole pass is `O(pixels)` independent of `radius`,
@@ -1998,42 +1997,31 @@ fn box_blur_axis(
     radius: u32,
     horizontal: bool,
 ) {
-    let window = i64::from(radius) * 2 + 1;
+    let radius = i64::from(radius);
+    let window = radius * 2 + 1;
     let (outer, inner) = if horizontal {
         (height, width)
     } else {
         (width, height)
     };
-    let stride = width as usize * 4;
+    let index = |o: u32, i: u32| {
+        let (x, y) = if horizontal { (i, o) } else { (o, i) };
+        y as usize * width as usize + x as usize
+    };
 
     for o in 0..outer {
-        for channel in 0..4usize {
-            let sample = |i: i64| -> i64 {
-                let clamped = i.clamp(0, i64::from(inner) - 1) as u32;
-                let index = if horizontal {
-                    o as usize * stride + clamped as usize * 4 + channel
-                } else {
-                    clamped as usize * stride + o as usize * 4 + channel
-                };
-                i64::from(src.get(index).copied().unwrap_or(0))
-            };
+        let sample = |i: i64| -> i64 {
+            let clamped = i.clamp(0, i64::from(inner) - 1) as u32;
+            i64::from(src.get(index(o, clamped)).copied().unwrap_or(0))
+        };
 
-            let mut sum: i64 = 0;
-            for i in -i64::from(radius)..=i64::from(radius) {
-                sum += sample(i);
+        let mut sum: i64 = (-radius..=radius).map(sample).sum();
+        for i in 0..inner {
+            if let Some(dest) = dst.get_mut(index(o, i)) {
+                *dest = (sum / window) as u8;
             }
-            for i in 0..inner as i64 {
-                let index = if horizontal {
-                    o as usize * stride + i as usize * 4 + channel
-                } else {
-                    i as usize * stride + o as usize * 4 + channel
-                };
-                if let Some(dest) = dst.get_mut(index) {
-                    *dest = (sum / window) as u8;
-                }
-                sum += sample(i + 1 + i64::from(radius));
-                sum -= sample(i - i64::from(radius));
-            }
+            sum += sample(i64::from(i) + 1 + radius);
+            sum -= sample(i64::from(i) - radius);
         }
     }
 }
@@ -2459,7 +2447,7 @@ impl EditorState {
                 Task::none()
             }
             Message::Released(point) => {
-                if self.model.released(point) {
+                if self.model.released(point, self.palette) {
                     self.refresh_display_handle();
                 }
                 Task::none()
@@ -3368,6 +3356,8 @@ fn draw_selection_highlight(
 
 /// The live preview of a Crop, Blur or Pixelate drag: the theme's canvas
 /// scrim everywhere outside the rectangle, and a solid accent outline on it.
+/// It shows which area is meant. For Blur and Pixelate the picture inside it
+/// stays readable until the drag ends, and only then the pattern replaces it.
 fn draw_region_dimming(
     frame: &mut canvas::Frame,
     fit: FitTransform,
@@ -3672,7 +3662,7 @@ mod tests {
         model.set_tool(Tool::Rectangle);
         model.pressed(point(2.0, 2.0));
         model.pointer_moved(point(10.0, 12.0));
-        model.released(point(10.0, 12.0));
+        model.released(point(10.0, 12.0), test_palette());
 
         assert_eq!(model.annotations().len(), 1);
         assert!(model.can_undo());
@@ -3689,7 +3679,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(20, 20));
         model.set_tool(Tool::Arrow);
         model.pressed(point(5.0, 5.0));
-        model.released(point(5.5, 5.2));
+        model.released(point(5.5, 5.2), test_palette());
 
         assert!(model.annotations().is_empty());
         assert!(!model.can_undo());
@@ -3700,7 +3690,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(20, 20));
         model.set_tool(Tool::Freehand);
         model.pressed(point(5.0, 5.0));
-        model.released(point(5.0, 5.0));
+        model.released(point(5.0, 5.0), test_palette());
 
         assert!(model.annotations().is_empty());
     }
@@ -3712,7 +3702,7 @@ mod tests {
         model.pressed(point(0.0, 0.0));
         model.pointer_moved(point(10.0, 10.0));
         model.pointer_moved(point(20.0, 0.0));
-        model.released(point(20.0, 0.0));
+        model.released(point(20.0, 0.0), test_palette());
 
         assert_eq!(model.annotations().len(), 1);
         match &model.annotations()[0].shape {
@@ -3728,7 +3718,7 @@ mod tests {
         model.set_width(StrokeWidth::Thick);
         model.set_tool(Tool::Arrow);
         model.pressed(point(0.0, 0.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
 
         let annotation = &model.annotations()[0];
         assert_eq!(annotation.color, AnnotationColor::Dark);
@@ -3742,12 +3732,12 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(5.0, 5.0));
-        model.released(point(20.0, 20.0));
+        model.released(point(20.0, 20.0), test_palette());
         let id = model.annotations()[0].id;
 
         model.set_tool(Tool::Select);
         model.pressed(point(10.0, 10.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
 
         assert_eq!(model.selected(), Some(id));
     }
@@ -3757,15 +3747,15 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(5.0, 5.0));
-        model.released(point(20.0, 20.0));
+        model.released(point(20.0, 20.0), test_palette());
 
         model.set_tool(Tool::Select);
         model.pressed(point(10.0, 10.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         assert!(model.selected().is_some());
 
         model.pressed(point(45.0, 45.0));
-        model.released(point(45.0, 45.0));
+        model.released(point(45.0, 45.0), test_palette());
         assert_eq!(model.selected(), None);
     }
 
@@ -3774,12 +3764,12 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(5.0, 5.0));
-        model.released(point(20.0, 20.0));
+        model.released(point(20.0, 20.0), test_palette());
         let undo_depth_after_draw = undo_depth(&model);
 
         model.set_tool(Tool::Select);
         model.pressed(point(10.0, 10.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
 
         assert_eq!(undo_depth(&model), undo_depth_after_draw);
     }
@@ -3789,14 +3779,14 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(5.0, 5.0));
-        model.released(point(15.0, 15.0));
+        model.released(point(15.0, 15.0), test_palette());
         let original_rect = rect_from_corners(point(5.0, 5.0), point(15.0, 15.0));
         let before = undo_depth(&model);
 
         model.set_tool(Tool::Select);
         model.pressed(point(10.0, 10.0));
         model.pointer_moved(point(15.0, 12.0));
-        model.released(point(15.0, 12.0));
+        model.released(point(15.0, 12.0), test_palette());
 
         assert_eq!(undo_depth(&model), before + 1);
         match &model.annotations()[0].shape {
@@ -3813,11 +3803,11 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Arrow);
         model.pressed(point(0.0, 0.0));
-        model.released(point(20.0, 20.0));
+        model.released(point(20.0, 20.0), test_palette());
 
         model.set_tool(Tool::Select);
         model.pressed(point(10.0, 10.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         assert_eq!(model.annotations().len(), 1);
 
         model.delete_selected();
@@ -3841,7 +3831,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(30, 30));
         model.set_tool(Tool::Ellipse);
         model.pressed(point(0.0, 0.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         assert_eq!(model.annotations().len(), 1);
 
         model.undo();
@@ -3858,13 +3848,13 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(30, 30));
         model.set_tool(Tool::Ellipse);
         model.pressed(point(0.0, 0.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         model.undo();
         assert!(model.can_redo());
 
         model.set_tool(Tool::Arrow);
         model.pressed(point(0.0, 0.0));
-        model.released(point(5.0, 5.0));
+        model.released(point(5.0, 5.0), test_palette());
         assert!(!model.can_redo());
     }
 
@@ -3875,12 +3865,12 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(100, 100));
         model.set_tool(Tool::Arrow);
         model.pressed(point(20.0, 20.0));
-        model.released(point(30.0, 30.0));
+        model.released(point(30.0, 30.0), test_palette());
 
         model.set_tool(Tool::Crop);
         model.pressed(point(10.0, 10.0));
         model.pointer_moved(point(50.0, 50.0));
-        model.released(point(50.0, 50.0));
+        model.released(point(50.0, 50.0), test_palette());
         assert_eq!(model.pending_crop(), Some(rect(10.0, 10.0, 40.0, 40.0)));
 
         assert!(model.apply_crop());
@@ -3897,11 +3887,11 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(100, 100));
         model.set_tool(Tool::Arrow);
         model.pressed(point(90.0, 90.0));
-        model.released(point(99.0, 99.0));
+        model.released(point(99.0, 99.0), test_palette());
 
         model.set_tool(Tool::Crop);
         model.pressed(point(0.0, 0.0));
-        model.released(point(20.0, 20.0));
+        model.released(point(20.0, 20.0), test_palette());
         model.apply_crop();
 
         assert!(model.annotations().is_empty());
@@ -3912,7 +3902,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(100, 100));
         model.set_tool(Tool::Crop);
         model.pressed(point(10.0, 10.0));
-        model.released(point(50.0, 50.0));
+        model.released(point(50.0, 50.0), test_palette());
         assert!(model.pending_crop().is_some());
 
         model.set_tool(Tool::Select);
@@ -3924,7 +3914,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(100, 100));
         model.set_tool(Tool::Crop);
         model.pressed(point(10.0, 10.0));
-        model.released(point(10.5, 10.2));
+        model.released(point(10.5, 10.2), test_palette());
         assert_eq!(model.pending_crop(), None);
     }
 
@@ -3933,7 +3923,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(80, 80));
         model.set_tool(Tool::Crop);
         model.pressed(point(0.0, 0.0));
-        model.released(point(40.0, 40.0));
+        model.released(point(40.0, 40.0), test_palette());
         model.apply_crop();
         assert_eq!(model.canvas().width(), 40);
 
@@ -3956,10 +3946,10 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Arrow);
         model.pressed(point(0.0, 0.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         model.set_tool(Tool::Select);
         model.pressed(point(5.0, 5.0));
-        model.released(point(5.0, 5.0));
+        model.released(point(5.0, 5.0), test_palette());
 
         model.set_color(AnnotationColor::Light);
         assert_eq!(model.annotations()[0].color, AnnotationColor::Light);
@@ -4202,7 +4192,7 @@ mod tests {
         }
         // Unlike drawing tools, Text commits on a single press — releasing
         // at the same point must not place a second annotation.
-        model.released(point(10.0, 12.0));
+        model.released(point(10.0, 12.0), test_palette());
         assert_eq!(model.annotations().len(), 1);
     }
 
@@ -4211,7 +4201,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(50, 50));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(2.0, 2.0));
-        model.released(point(10.0, 10.0));
+        model.released(point(10.0, 10.0), test_palette());
         assert_eq!(
             model.selected_text(),
             None,
@@ -4376,10 +4366,6 @@ mod tests {
 
     #[test]
     fn dragging_the_pixelate_tool_mutates_canvas_pixels_and_pushes_undo() {
-        // A non-uniform base — pixelating a uniform region is a legitimate
-        // no-op for the kernel itself (see `pixelate_region_leaves_a_
-        // uniform_region_unchanged`), so `tiny_frame`'s all-zero pixels
-        // would make this test assert the wrong thing.
         let mut pixels = vec![0u8; 40 * 40 * 4];
         for (i, chunk) in pixels.chunks_mut(4).enumerate() {
             let v = if i % 2 == 0 { 255 } else { 0 };
@@ -4391,7 +4377,7 @@ mod tests {
         model.set_tool(Tool::Pixelate);
         model.pressed(point(2.0, 2.0));
         model.pointer_moved(point(20.0, 20.0));
-        let changed = model.released(point(20.0, 20.0));
+        let changed = model.released(point(20.0, 20.0), test_palette());
 
         assert!(changed, "a real redaction drag must report a canvas change");
         assert_ne!(model.canvas().pixels(), before.as_slice());
@@ -4403,10 +4389,6 @@ mod tests {
 
     #[test]
     fn dragging_the_blur_tool_mutates_canvas_pixels_and_pushes_undo() {
-        // A non-uniform base so a blur has something to smooth — a uniform
-        // image is a poor test here (see `blur_region_leaves_a_uniform_
-        // region_unchanged` above, which covers that case on the kernel
-        // directly).
         let mut pixels = vec![0u8; 40 * 40 * 4];
         for (i, chunk) in pixels.chunks_mut(4).enumerate() {
             let v = if i % 2 == 0 { 255 } else { 0 };
@@ -4419,11 +4401,17 @@ mod tests {
         model.set_tool(Tool::Blur);
         model.pressed(point(2.0, 2.0));
         model.pointer_moved(point(30.0, 30.0));
-        let changed = model.released(point(30.0, 30.0));
+        let changed = model.released(point(30.0, 30.0), test_palette());
 
         assert!(changed);
         assert_ne!(model.canvas().pixels(), before.as_slice());
         assert!(model.can_undo());
+
+        let covered = model.canvas().pixels().to_vec();
+        model.undo();
+        assert_eq!(model.canvas().pixels(), before.as_slice());
+        model.redo();
+        assert_eq!(model.canvas().pixels(), covered.as_slice());
     }
 
     #[test]
@@ -4431,7 +4419,7 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(40, 40));
         model.set_tool(Tool::Blur);
         model.pressed(point(5.0, 5.0));
-        let changed = model.released(point(5.2, 5.1));
+        let changed = model.released(point(5.2, 5.1), test_palette());
 
         assert!(!changed);
         assert!(!model.can_undo());
@@ -4442,11 +4430,11 @@ mod tests {
         let mut model = EditorModel::new(tiny_frame(40, 40));
         model.set_tool(Tool::Rectangle);
         model.pressed(point(2.0, 2.0));
-        assert!(!model.released(point(20.0, 20.0)));
+        assert!(!model.released(point(20.0, 20.0), test_palette()));
 
         model.set_tool(Tool::Crop);
         model.pressed(point(2.0, 2.0));
-        assert!(!model.released(point(20.0, 20.0)));
+        assert!(!model.released(point(20.0, 20.0), test_palette()));
     }
 
     // -- redact_pixel_rect ------------------------------------------------------
@@ -4467,6 +4455,20 @@ mod tests {
     }
 
     #[test]
+    fn redact_pixel_rect_covers_every_pixel_the_drag_touched() {
+        let covered = redact_pixel_rect(rect(10.4, 19.6, 10.4, 5.0), 40, 40).expect("on canvas");
+        assert_eq!(
+            covered,
+            PixelRect {
+                x: 10,
+                y: 19,
+                width: 11,
+                height: 6
+            }
+        );
+    }
+
+    #[test]
     fn redact_pixel_rect_rejects_a_rect_entirely_off_canvas() {
         assert_eq!(
             redact_pixel_rect(rect(100.0, 100.0, 10.0, 10.0), 20, 20),
@@ -4474,307 +4476,258 @@ mod tests {
         );
     }
 
-    // -- pixelate_region kernel ---------------------------------------------
+    // -- covering an area (Blur and Pixelate) -------------------------------
 
+    const REDACT_KINDS: [RedactKind; 2] = [RedactKind::Blur, RedactKind::Pixelate];
+
+    /// Two pictures that differ in every pixel and every channel, alpha
+    /// included.
+    fn two_different_pictures(width: u32, height: u32) -> [Frame; 2] {
+        let first: Vec<u8> = (0..width * height * 4).map(|i| (i % 251) as u8).collect();
+        let second = first.iter().map(|byte| 255 - byte).collect();
+        [first, second].map(|pixels| Frame::new(width, height, 1.0, pixels).expect("valid buffer"))
+    }
+
+    fn redacted(picture: &Frame, kind: RedactKind, area: Rectangle, seed: u64) -> Frame {
+        let mut model = EditorModel::new(picture.clone());
+        assert!(model.apply_redaction(kind, area, test_palette(), seed));
+        model.canvas().clone()
+    }
+
+    /// The pixels of `frame` that lie inside `area`, or those outside it.
+    fn pixels_where(frame: &Frame, area: PixelRect, inside: bool) -> Vec<[u8; 4]> {
+        let columns = area.x..area.x + area.width;
+        let rows = area.y..area.y + area.height;
+        frame
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(0u32..)
+            .filter(|(_, i)| {
+                let (x, y) = (i % frame.width(), i / frame.width());
+                (columns.contains(&x) && rows.contains(&y)) == inside
+            })
+            .map(|(pixel, _)| *pixel)
+            .collect()
+    }
+
+    /// Areas in the middle, over each corner, over everything, and of one
+    /// pixel, on a 90x70 picture.
+    fn sample_areas() -> [Rectangle; 7] {
+        [
+            rect(20.0, 15.0, 50.0, 40.0),
+            rect(0.0, 0.0, 30.0, 25.0),
+            rect(65.0, 50.0, 25.0, 20.0),
+            rect(65.0, 50.0, 500.0, 500.0),
+            rect(0.0, 0.0, 90.0, 70.0),
+            rect(40.0, 30.0, 1.0, 1.0),
+            rect(89.0, 69.0, 1.0, 1.0),
+        ]
+    }
+
+    /// The promise itself: what was covered has no influence on what
+    /// replaces it.
     #[test]
-    fn pixelate_region_flattens_a_block_to_its_average() {
-        let width = 4u32;
-        let height = 2u32;
-        // Row 0: [0,0,0,255] [255,255,255,255] ...; a 2x2 block starting at
-        // (0,0) should average to [128,128,128,255] (integer division).
-        let mut buf = vec![0u8; (width * height * 4) as usize];
-        let set = |buf: &mut [u8], x: u32, y: u32, v: u8| {
-            let i = (y * width + x) as usize * 4;
-            buf[i..i + 4].copy_from_slice(&[v, v, v, 255]);
-        };
-        set(&mut buf, 0, 0, 0);
-        set(&mut buf, 1, 0, 255);
-        set(&mut buf, 0, 1, 0);
-        set(&mut buf, 1, 1, 255);
-
-        pixelate_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width: 2,
-                height: 2,
-            },
-            2,
-        );
-
-        for y in 0..2 {
-            for x in 0..2 {
-                let i = (y * width + x) as usize * 4;
-                assert_eq!(&buf[i..i + 4], &[127, 127, 127, 255]);
+    fn a_covered_area_does_not_depend_on_the_picture() {
+        let [one, other] = two_different_pictures(90, 70);
+        for kind in REDACT_KINDS {
+            for area in sample_areas() {
+                let covered = redact_pixel_rect(area, 90, 70).expect("on the canvas");
+                let a = redacted(&one, kind, area, 7);
+                let b = redacted(&other, kind, area, 7);
+                assert_eq!(
+                    pixels_where(&a, covered, true),
+                    pixels_where(&b, covered, true),
+                    "{kind:?} {area:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn pixelate_region_leaves_a_uniform_region_unchanged() {
-        let width = 10u32;
-        let height = 10u32;
-        let original = vec![[42u8, 10, 200, 255]; (width * height) as usize].concat();
-        let mut buf = original.clone();
-        pixelate_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 1,
-                y: 1,
-                width: 6,
-                height: 6,
-            },
-            PIXELATE_BLOCK_PX,
-        );
-        assert_eq!(buf, original);
+    fn a_covered_area_in_a_saved_png_does_not_depend_on_the_picture() {
+        let area = rect(20.0, 15.0, 50.0, 40.0);
+        let covered = redact_pixel_rect(area, 90, 70).expect("on the canvas");
+        for kind in REDACT_KINDS {
+            let [a, b] = two_different_pictures(90, 70).map(|picture| {
+                let bytes =
+                    storage::encode_frame(&redacted(&picture, kind, area, 7), ImageFormat::Png, 0)
+                        .expect("encodes");
+                let saved = ::image::load_from_memory(&bytes)
+                    .expect("decodes")
+                    .into_rgba8();
+                let saved = Frame::new(90, 70, 1.0, saved.into_raw()).expect("valid buffer");
+                pixels_where(&saved, covered, true)
+            });
+            assert_eq!(a, b, "{kind:?}");
+        }
+    }
+
+    /// WebP is lossy, so pixels next to the area change the saved pixels just
+    /// inside it. The two pictures therefore differ only where they are
+    /// covered, and the whole files must be the same, byte for byte.
+    #[test]
+    fn pictures_that_differ_only_where_covered_save_as_the_same_file() {
+        let area = rect(20.0, 15.0, 50.0, 40.0);
+        let covered = redact_pixel_rect(area, 90, 70).expect("on the canvas");
+        let [one, other] = two_different_pictures(90, 70);
+        let mut mixed = one.pixels().to_vec();
+        for y in covered.y..covered.y + covered.height {
+            let start = (y * 90 + covered.x) as usize * 4;
+            let end = start + covered.width as usize * 4;
+            mixed[start..end].copy_from_slice(&other.pixels()[start..end]);
+        }
+        let mixed = Frame::new(90, 70, 1.0, mixed).expect("valid buffer");
+
+        for kind in REDACT_KINDS {
+            for (format, quality) in [
+                (ImageFormat::Png, 0),
+                (ImageFormat::Webp, 90),
+                (ImageFormat::Webp, 100),
+            ] {
+                let [a, b] = [&one, &mixed].map(|picture| {
+                    storage::encode_frame(&redacted(picture, kind, area, 7), format, quality)
+                        .expect("encodes")
+                });
+                assert!(a == b, "{kind:?} {format:?} at quality {quality}");
+            }
+        }
     }
 
     #[test]
-    fn pixelate_region_only_touches_pixels_inside_the_rect() {
-        let width = 10u32;
-        let height = 10u32;
-        let mut buf: Vec<u8> = (0..(width * height * 4)).map(|i| (i % 251) as u8).collect();
-        let before = buf.clone();
-        pixelate_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 2,
-                y: 2,
-                width: 3,
-                height: 3,
-            },
-            3,
-        );
+    fn covering_an_area_leaves_every_other_pixel_alone() {
+        let [picture, _] = two_different_pictures(90, 70);
+        for kind in REDACT_KINDS {
+            for area in sample_areas() {
+                let covered = redact_pixel_rect(area, 90, 70).expect("on the canvas");
+                assert_eq!(
+                    pixels_where(&redacted(&picture, kind, area, 7), covered, false),
+                    pixels_where(&picture, covered, false),
+                    "{kind:?} {area:?}"
+                );
+            }
+        }
+    }
 
-        for y in 0..height {
-            for x in 0..width {
-                let inside = (2..5).contains(&x) && (2..5).contains(&y);
-                let i = (y * width + x) as usize * 4;
-                if !inside {
-                    assert_eq!(
-                        &buf[i..i + 4],
-                        &before[i..i + 4],
-                        "pixel ({x},{y}) outside the rect changed"
-                    );
+    /// Through the same calls a real drag makes, where the seed is random.
+    #[test]
+    fn two_redactions_get_different_patterns() {
+        for tool in [Tool::Blur, Tool::Pixelate] {
+            let [a, b] = [(); 2].map(|()| {
+                let mut model = EditorModel::new(tiny_frame(90, 70));
+                model.set_tool(tool);
+                model.pressed(point(0.0, 0.0));
+                assert!(model.released(point(90.0, 70.0), test_palette()));
+                model.canvas().pixels().to_vec()
+            });
+            assert!(a != b, "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn pixelate_paints_flat_blocks_in_many_shades_of_the_theme() {
+        let side = PIXELATE_BLOCK_PX * 8;
+        for (name, theme) in crate::modules::every_theme() {
+            let palette = ColorPalette::from_theme(&theme);
+            let mut model = EditorModel::new(tiny_frame(side, side));
+            let everything = rect(0.0, 0.0, side as f32, side as f32);
+            assert!(model.apply_redaction(RedactKind::Pixelate, everything, palette, 7));
+
+            let mut shades = std::collections::HashSet::new();
+            for row in 0..8 {
+                for column in 0..8 {
+                    let block = PixelRect {
+                        x: column * PIXELATE_BLOCK_PX,
+                        y: row * PIXELATE_BLOCK_PX,
+                        width: PIXELATE_BLOCK_PX,
+                        height: PIXELATE_BLOCK_PX,
+                    };
+                    let pixels = pixels_where(model.canvas(), block, true);
+                    let shade = pixels[0];
+                    assert!(pixels.iter().all(|pixel| *pixel == shade), "{name}");
+                    assert_shade_of(palette, shade, name);
+                    shades.insert(shade);
                 }
             }
+            assert!(shades.len() > 32, "{name}: {} shades", shades.len());
         }
     }
 
     #[test]
-    fn pixelate_region_does_not_panic_on_a_rect_extending_past_the_image() {
-        let width = 5u32;
-        let height = 5u32;
-        let mut buf = vec![7u8; (width * height * 4) as usize];
-        pixelate_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 3,
-                y: 3,
-                width: 50,
-                height: 50,
-            },
-            4,
-        );
-        // No panic is the assertion; a light sanity check that something
-        // still looks like valid pixel data.
-        assert_eq!(buf.len(), (width * height * 4) as usize);
-    }
+    fn blur_paints_soft_steps_in_shades_of_the_theme() {
+        let side = 144u32;
+        for (name, theme) in crate::modules::every_theme() {
+            let palette = ColorPalette::from_theme(&theme);
+            let mut model = EditorModel::new(tiny_frame(side, side));
+            let everything = rect(0.0, 0.0, side as f32, side as f32);
+            assert!(model.apply_redaction(RedactKind::Blur, everything, palette, 7));
 
-    #[test]
-    fn pixelate_region_block_size_zero_does_not_infinite_loop_or_panic() {
-        let width = 6u32;
-        let height = 6u32;
-        let mut buf = vec![3u8; (width * height * 4) as usize];
-        pixelate_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width: 6,
-                height: 6,
-            },
-            0,
-        );
-        assert_eq!(buf.len(), (width * height * 4) as usize);
-    }
-
-    // -- blur_region kernel ---------------------------------------------------
-
-    #[test]
-    fn blur_region_leaves_a_uniform_region_unchanged() {
-        let width = 20u32;
-        let height = 20u32;
-        let original = vec![[80u8, 80, 80, 255]; (width * height) as usize].concat();
-        let mut buf = original.clone();
-        blur_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 3,
-                y: 3,
-                width: 10,
-                height: 10,
-            },
-            BLUR_RADIUS_PX,
-        );
-        assert_eq!(buf, original);
-    }
-
-    #[test]
-    fn blur_region_smooths_a_sharp_edge() {
-        let width = 40u32;
-        let height = 10u32;
-        // Left half black, right half white.
-        let mut buf = vec![0u8; (width * height * 4) as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let v = if x < width / 2 { 0 } else { 255 };
-                let i = (y * width + x) as usize * 4;
-                buf[i..i + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-        }
-        blur_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-            6,
-        );
-
-        // A pixel right at the old boundary is now some mid-gray, not pure
-        // black or pure white.
-        let boundary_i = (5 * width + width / 2) as usize * 4;
-        let boundary_value = buf[boundary_i];
-        assert!(
-            boundary_value > 10 && boundary_value < 245,
-            "expected a blended gray at the boundary, got {boundary_value}"
-        );
-    }
-
-    #[test]
-    fn blur_region_only_touches_pixels_inside_the_rect() {
-        let width = 20u32;
-        let height = 20u32;
-        let mut buf: Vec<u8> = (0..(width * height * 4)).map(|i| (i % 199) as u8).collect();
-        let before = buf.clone();
-        blur_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 5,
-                y: 5,
-                width: 4,
-                height: 4,
-            },
-            3,
-        );
-
-        for y in 0..height {
-            for x in 0..width {
-                let inside = (5..9).contains(&x) && (5..9).contains(&y);
-                let i = (y * width + x) as usize * 4;
-                if !inside {
-                    assert_eq!(
-                        &buf[i..i + 4],
-                        &before[i..i + 4],
-                        "pixel ({x},{y}) outside the rect changed"
-                    );
+            let pixels = model.canvas().pixels();
+            let red = |x: u32, y: u32| pixels[((y * side + x) * 4) as usize];
+            let (mut darkest, mut lightest) = (255u8, 0u8);
+            for y in 0..side - 1 {
+                for x in 0..side - 1 {
+                    let here = red(x, y);
+                    darkest = darkest.min(here);
+                    lightest = lightest.max(here);
+                    let step = here
+                        .abs_diff(red(x + 1, y))
+                        .max(here.abs_diff(red(x, y + 1)));
+                    assert!(step <= 12, "{name}: a hard step of {step} at {x},{y}");
                 }
             }
+            assert!(
+                lightest - darkest > 40,
+                "{name}: flat, {darkest} to {lightest}"
+            );
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert_shade_of(palette, *pixel, name);
+            }
+        }
+    }
+
+    /// Opaque, and between the theme's dark and light color in every channel.
+    fn assert_shade_of(palette: ColorPalette, pixel: [u8; 4], name: &str) {
+        let (dark, light) = (palette.dark, palette.light);
+        for (value, a, b) in [
+            (pixel[0], dark.r, light.r),
+            (pixel[1], dark.g, light.g),
+            (pixel[2], dark.b, light.b),
+        ] {
+            assert!((a.min(b)..=a.max(b)).contains(&value), "{name}: {pixel:?}");
+        }
+        assert_eq!(pixel[3], 255, "{name}");
+    }
+
+    #[test]
+    fn covering_an_area_past_the_edge_stays_inside_the_picture() {
+        let mut model = EditorModel::new(tiny_frame(5, 5));
+        for kind in REDACT_KINDS {
+            assert!(model.apply_redaction(kind, rect(3.0, 3.0, 50.0, 50.0), test_palette(), 7));
+            assert_eq!(model.canvas().pixels().len(), 5 * 5 * 4);
+            assert!(!model.apply_redaction(kind, rect(9.0, 9.0, 5.0, 5.0), test_palette(), 7));
         }
     }
 
     #[test]
-    fn blur_region_does_not_panic_near_every_image_edge() {
-        let width = 8u32;
-        let height = 8u32;
-        let mut buf = vec![99u8; (width * height * 4) as usize];
-        // A rect that touches all four edges, with a blur radius larger
-        // than the image itself — the padding math must clamp, not
-        // underflow/overflow.
-        blur_region(
-            &mut buf,
-            width,
-            height,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-            50,
-        );
-        assert_eq!(buf.len(), (width * height * 4) as usize);
-    }
-
-    #[test]
-    #[ignore = "manual perf check for the Stage 15 handoff — run with \
-                `cargo test --release -- --ignored redaction_kernels_are_fast_at_4k --nocapture`"]
-    fn redaction_kernels_are_fast_at_4k() {
-        let width = 3840u32;
-        let height = 2160u32;
-        let rect_whole = PixelRect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-
-        let mut buf = vec![128u8; width as usize * height as usize * 4];
-        let start = std::time::Instant::now();
-        pixelate_region(&mut buf, width, height, rect_whole, PIXELATE_BLOCK_PX);
-        let pixelate_elapsed = start.elapsed();
-
-        let mut buf = vec![128u8; width as usize * height as usize * 4];
-        let start = std::time::Instant::now();
-        blur_region(&mut buf, width, height, rect_whole, BLUR_RADIUS_PX);
-        let blur_elapsed = start.elapsed();
-
-        // A realistic redaction — a face, a license plate, a phone number —
-        // on a 4K screenshot, not "the whole frame" (that's the worst case
-        // above, deliberately included because it bounds the cost
-        // regardless of how a user drags).
-        let typical_rect = PixelRect {
-            x: 1000,
-            y: 900,
-            width: 600,
-            height: 400,
-        };
-        let mut buf = vec![128u8; width as usize * height as usize * 4];
-        let start = std::time::Instant::now();
-        pixelate_region(&mut buf, width, height, typical_rect, PIXELATE_BLOCK_PX);
-        let typical_pixelate_elapsed = start.elapsed();
-
-        let mut buf = vec![128u8; width as usize * height as usize * 4];
-        let start = std::time::Instant::now();
-        blur_region(&mut buf, width, height, typical_rect, BLUR_RADIUS_PX);
-        let typical_blur_elapsed = start.elapsed();
-
-        eprintln!(
-            "4K canvas, whole-frame region (worst case): pixelate {pixelate_elapsed:?}, blur {blur_elapsed:?}"
-        );
-        eprintln!(
-            "4K canvas, 600x400 region (typical redaction): pixelate {typical_pixelate_elapsed:?}, blur {typical_blur_elapsed:?}"
-        );
+    #[ignore = "manual timing check, run with \
+                `cargo test --release -- --ignored covering_a_4k_picture_is_fast --nocapture`"]
+    fn covering_a_4k_picture_is_fast() {
+        let (width, height) = (3840u32, 2160u32);
+        // The worst case a drag can ask for, and a more usual one.
+        for (label, area) in [
+            ("whole picture", rect(0.0, 0.0, 3840.0, 2160.0)),
+            ("600x400", rect(1000.0, 900.0, 600.0, 400.0)),
+        ] {
+            let area = redact_pixel_rect(area, width, height).expect("on the canvas");
+            for kind in REDACT_KINDS {
+                let mut buf = vec![128u8; width as usize * height as usize * 4];
+                let start = std::time::Instant::now();
+                cover_region(&mut buf, width, height, area, kind, test_palette(), 7);
+                eprintln!("4K, {label}, {kind:?}: {:?}", start.elapsed());
+            }
+        }
     }
 
     // -- raster_text (plumbing only — see the module doc comment on why
