@@ -16,7 +16,7 @@ pkgver=${_version//-/}
 pkgrel=1
 pkgdesc='Skuggsja, the screenshot and screen-recording app for the Midgard desktop environment (niri)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/JorDunn/skuggsja'
+url='https://github.com/MidgardDesktop/skuggsja'
 license=('MIT OR Apache-2.0')
 # The package was called saola-capture, up to 0.1.0-dev.1. For a package you
 # build and install yourself it is `conflicts` that does the work: pacman asks

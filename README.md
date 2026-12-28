@@ -23,7 +23,7 @@ This gets the PKGBUILD file of the latest release and builds the package.
 
 ```sh
 mkdir -p ~/builds/skuggsja && cd ~/builds/skuggsja
-curl -fLO https://github.com/JorDunn/skuggsja/releases/latest/download/PKGBUILD
+curl -fLO https://github.com/MidgardDesktop/skuggsja/releases/latest/download/PKGBUILD
 makepkg -si
 ```
 
