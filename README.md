@@ -364,6 +364,189 @@ Put this line by itself, not in binds.
 spawn-at-startup "skuggsja" "daemon"
 ```
 
+## Check a release
+
+Do these steps in order to prove that a build works. They take some minutes and need a niri session, ffmpeg, a panel with a tray, a sound output and an app that accepts pasted images.
+
+The results below are for the default settings. If `save-dir` is set, look there instead of `~/Pictures/Captures`.
+
+### Get ready
+
+1. Install the build that you want to check (see "Install"). Set up the `Print` key from "Add key combinations".
+2. If a Skuggsja tray icon shows, right-click it and click "Quit daemon".
+3. In a terminal, run this command and leave the terminal open.
+
+```sh
+skuggsja daemon
+```
+
+**You see:** the Skuggsja icon, a ring, in the tray.
+
+Run the other commands in a second terminal.
+
+### 1. Screenshot with Print
+
+Press `Print`. Then paste into an app that accepts images.
+
+**You see:** the screen flashes and a "Screenshot saved" notice names a new `Screenshot_….webp` file. The file is in `~/Pictures/Captures`, and the paste gives the same image.
+
+### 2. Region
+
+```sh
+skuggsja shot --region
+```
+
+Drag a box, then press Enter.
+
+**You see:** the screen stands still while you drag, with the size of the box next to it. After Enter, the terminal prints the path of the file. The image holds only the box.
+
+### 3. Window
+
+```sh
+skuggsja shot --window
+```
+
+**You see:** the terminal prints a path. The image holds only the terminal window.
+
+### 4. Edit and export an image
+
+```sh
+skuggsja shot --fullscreen
+```
+
+1. Click the "Screenshot saved" notice before it fades.
+2. Click "Arrow" and drag on the image.
+3. Click "Blur" and drag a box over some small text.
+4. In the path field at the bottom, change the `.webp` at the end to `-edited.png`. Then click "Save As".
+
+**You see:** the edit tool opens with the image. The arrow shows, and the text in the box cannot be read. After "Save As" the window shows "Saved:" and the new path.
+
+```sh
+xdg-open ~/Pictures/Captures
+```
+
+**You see:** the folder has both files. Open them: the `-edited.png` file has the arrow and the blur, and the first file has neither.
+
+### 5. Color picker
+
+```sh
+skuggsja pick-color
+```
+
+Click a point on the screen. Then paste into a text field.
+
+**You see:** the terminal prints a color such as `#1A2B3C`, a "Color picked" notice shows that color, and the paste gives the same text.
+
+### 6. Record with system audio
+
+Play some sound, and keep it playing. Then run:
+
+```sh
+skuggsja record start --audio system
+```
+
+Wait 30 seconds. Right-click the tray icon and click "Stop recording".
+
+**You see:** the tray icon fills while the recording runs. After the stop it is a ring again, and a "Recording saved" notice names a `Recording_….mkv` file.
+
+```sh
+ffprobe -v error -show_entries stream=codec_name:format=duration -of default=nw=1 "$(ls -t ~/Pictures/Captures/Recording_*.mkv | head -n 1)"
+```
+
+**You see:** `codec_name=hevc`, `codec_name=opus` and a duration of about 30 seconds.
+
+```sh
+ffplay -autoexit "$(ls -t ~/Pictures/Captures/Recording_*.mkv | head -n 1)"
+```
+
+**You see:** the recording of the screen plays, and you hear the sound.
+
+### 7. GIF export
+
+Make a short, small recording:
+
+```sh
+skuggsja record start --region --geometry 640x480+100+100
+```
+
+Move the pointer in the top left part of the screen for 5 seconds. Then run:
+
+```sh
+skuggsja record stop
+```
+
+Then open the app window:
+
+```sh
+skuggsja open
+```
+
+Click "History". In the row of the newest recording, click "Export GIF".
+
+**You see:** the button shows "Exporting…", and then the window shows "Exported", the name of a `.gif` file and its size.
+
+```sh
+ffplay -loop 0 "$(ls -t ~/Pictures/Captures/Recording_*.gif | head -n 1)"
+```
+
+**You see:** the GIF shows the part of the screen that you recorded, again and again. Press `q` to close it.
+
+### 8. Capture from a script, without the daemon
+
+```sh
+skuggsja shot --fullscreen --no-daemon --no-copy --format=png --output=/tmp/skuggsja-check
+```
+
+**You see:** the terminal prints the path of a `.png` file in `/tmp/skuggsja-check`, and the file shows the whole screen. No flash and no notice show.
+
+### 9. Change the theme during a recording
+
+Start a recording, and keep the app window open:
+
+```sh
+skuggsja record start
+skuggsja open
+```
+
+In `~/.config/midgard/theme.toml`, set `theme = "classic"`. If it is `"classic"` already, set `theme = "index"`. Save the file, wait some seconds, then stop the recording:
+
+```sh
+skuggsja record stop
+```
+
+**You see:** the tray icon and the open window change their look, and the icon stays filled. After the stop, the terminal prints a path.
+
+```sh
+ffplay -autoexit "$(ls -t ~/Pictures/Captures/Recording_*.mkv | head -n 1)"
+```
+
+**You see:** the recording plays from start to end, with the change of look in it.
+
+### 10. Follow light and dark
+
+In `~/.config/midgard/theme.toml`, set `theme = "index"` and `mode = "auto"`. With the app window open, switch the system to light:
+
+```sh
+gsettings set org.gnome.desktop.interface color-scheme prefer-light
+```
+
+Then take a screenshot:
+
+```sh
+skuggsja shot --fullscreen
+```
+
+Switch to dark, and take one more:
+
+```sh
+gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+skuggsja shot --fullscreen
+```
+
+**You see:** after each switch, the open window, the tray icon and the next notice use the colors of the new mode. The tray icon is dark in light mode and light in dark mode.
+
+When you finish, put your own values back in `theme.toml` and in the system setting.
+
 ## Facts to know
 
 - The region box is for one screen only. You cannot select a region across two screens.
