@@ -450,7 +450,7 @@ fn life_fraction(theme: &Theme, elapsed: Duration) -> f32 {
 }
 
 /// `elapsed / total`, clamped to `0.0..=1.0`. A zero-duration `total` (a
-/// pathological `capture.toml`-adjacent theme override, not reachable from
+/// pathological `config.toml`-adjacent theme override, not reachable from
 /// the built-in theme) returns `1.0` — "already fully elapsed" — rather
 /// than dividing by zero.
 fn fraction(elapsed: Duration, total: Duration) -> f32 {

@@ -2243,7 +2243,7 @@ fn load_canvas(path: &Path) -> Result<Frame, String> {
 }
 
 /// Infers the format a path implies from its extension, falling back to
-/// `default` (the loaded `capture.toml`'s own `image-format`) for anything
+/// `default` (the loaded `config.toml`'s own `image-format`) for anything
 /// else — including no extension at all, which a hand-typed Save As path is
 /// entirely likely to have.
 fn format_for_path(path: &Path, default: ImageFormat) -> ImageFormat {
@@ -2256,7 +2256,7 @@ fn format_for_path(path: &Path, default: ImageFormat) -> ImageFormat {
 
 /// Parses the export panel's free-text quality field (see
 /// [`EditorState::export_quality_text`]) into a `1..=100` WebP quality,
-/// falling back to `default` (the loaded `capture.toml`'s `webp-quality`)
+/// falling back to `default` (the loaded `config.toml`'s `webp-quality`)
 /// for anything that doesn't parse as a whole number — empty, garbage, or a
 /// value so large `as u8` would misbehave (`u32` first, *then* clamped,
 /// specifically so a huge number like `"99999"` clamps to `100` instead of
@@ -2331,7 +2331,7 @@ pub struct EditorState {
     text_sizes: TextSizeScale,
     webp_quality: u8,
     /// The export panel's format picker (PLAN.md Stage 15's "format
-    /// (WebP/PNG)") — starts at `default_format` (the loaded `capture.toml`'s
+    /// (WebP/PNG)") — starts at `default_format` (the loaded `config.toml`'s
     /// own knob) and from then on is a plain user choice, independent of it.
     /// Governs Save/Save As only: [`format_for_path`] still lets an
     /// explicit `.png`/`.webp` typed into Save As win outright (unchanged
