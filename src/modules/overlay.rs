@@ -1,8 +1,9 @@
 //! The region-selection overlay: the frozen-frame surface a `shot --region`
 //! with no `--geometry` maps so the user can drag out a rectangle (PLAN.md
-//! Stage 7; `docs/SAOLA-STYLE-GUIDE.md` §7's capture-overlay row —
-//! "Dashed terracotta selection edge with round terracotta handles, size
-//! readout, floating toolbar").
+//! Stage 7; the capture-overlay row in §7 of the
+//! [style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md):
+//! "Capture scrim outside the selection, dashed `active` edge with round
+//! handles, size readout, floating toolbar").
 //!
 //! # Freeze first, map second (the rule this module exists to honour)
 //!

@@ -552,8 +552,10 @@ fn run_daemon(config_dir: Option<&Path>) -> ExitCode {
     }
 }
 
-/// PLAN.md Stage 6, task 4: `docs/SAOLA-STYLE-GUIDE.md` §11's checklist,
-/// walked for both surfaces this stage adds. Ten items, in order:
+/// PLAN.md Stage 6, task 4: the checklist for a new surface (§11 of the
+/// [style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md)),
+/// walked for both surfaces this stage adds. The item numbers and section
+/// references below are those of the guide as it was then. Ten items, in order:
 ///
 /// **The flash** (`modules::flash`):
 /// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's lighter color
@@ -873,8 +875,8 @@ impl Daemon {
             // Stage 13: a recording that started, but not with the audio it
             // was asked for. The same notice card as a failure, because the
             // style guide carries severity in the *wording* and never in a
-            // colour (CLAUDE.md's Design language, "three colors, never a
-            // fourth") — so there is nothing else for a warning to look like.
+            // colour (AGENTS.md's Design language) — so there is nothing else
+            // for a warning to look like.
             Message::Warning { title, body } => {
                 self.toasts.push_notice(title, body, Instant::now());
                 self.sync_toast_surface()
