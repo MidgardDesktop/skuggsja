@@ -1782,6 +1782,7 @@ pub enum ServeOutcome {
 pub async fn serve(
     connection: &Connection,
     events: iced::futures::channel::mpsc::Sender<DaemonEvent>,
+    theme: crate::modules::SharedTheme,
 ) -> zbus::Result<ServeOutcome> {
     // **Stage 12**: built here, before `CaptureService` takes ownership of
     // its own clone, so `modules::tray` can share the exact same recorder
@@ -1817,6 +1818,7 @@ pub async fn serve(
                 connection.clone(),
                 recorder,
                 events,
+                theme,
             ));
             Ok(ServeOutcome::Serving)
         }
@@ -1974,6 +1976,8 @@ async fn name_has_owner(bus: &DBusProxy<'_>) -> Result<bool, ClientError> {
 fn spawn_daemon_detached() -> Result<(), ClientError> {
     let exe = std::env::current_exe().map_err(ClientError::Spawn)?;
     Command::new(exe)
+        // So that the daemon reads the theme from the same folder.
+        .args(crate::config::forwarded_args())
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

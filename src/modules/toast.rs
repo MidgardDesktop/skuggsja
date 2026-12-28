@@ -487,7 +487,7 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
     let padding = theme.sizes.popover_padding;
     let title_font = midgard::convert::ui_font(theme);
     let body_font = midgard::convert::ui_font_regular(theme);
-    let title_size = theme.typography.role(TypeRole::Body).size;
+    let title_size = theme.typography.role(TypeRole::BodyStrong).size;
     let meta_size = theme.typography.role(TypeRole::Meta).size;
     let body_size = theme.typography.role(TypeRole::Secondary).size;
     let gap = theme.sizes.pill_gap;

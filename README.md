@@ -84,7 +84,22 @@ Skuggsja uses the first of these folders that is set:
 
 If that folder has no `config.toml`, Skuggsja reads `midgard/config.toml` in `$XDG_CONFIG_DIRS` (default: `/etc/xdg`).
 
-`--config-dir` applies to the command and to the windows that process opens. `skuggsja open` asks the daemon to open the window, so the window then uses the daemon's folder. Use `skuggsja window --config-dir <dir>` instead.
+`--config-dir` applies to the command, to the windows that process opens, and to a daemon that the command starts. `skuggsja open` asks the daemon to open the window, so the window then uses the daemon's folder. Use `skuggsja window --config-dir <dir>` instead.
+
+### The look
+
+The colors, shapes and fonts come from the theme that `~/.config/midgard/theme.toml` names, as for the rest of the Midgard desktop. For example:
+
+```toml
+theme = "classic"
+mode = "auto"
+```
+
+`theme` is `index` (the default) or `classic`, or a theme of your own. `mode` is `light`, `dark` or `auto` (the default), which follows the light or dark setting of the system.
+
+The daemon and the app window follow a change to this file or to the system setting while they run. A file that cannot be used prints a message and keeps the current look. Without the file, Skuggsja uses the default theme. The app looks for `theme.toml` in the folder that "Where Skuggsja looks" gives for `config.toml`.
+
+A picture that is open in the edit tool keeps the colors and text font it opened with. The controls around it change.
 
 ### Moving from capture.toml
 

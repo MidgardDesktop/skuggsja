@@ -98,6 +98,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use midgard::{Chrome, Theme};
+
+use crate::modules::SharedTheme;
 use serde::Serialize;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type, Value};
@@ -222,6 +224,8 @@ const ITEM_ID: &str = "io.nodetwo.Midgard.Capture";
 /// source of truth" posture the `Recording` D-Bus property already has.
 struct SniItem {
     recorder: SharedRecorder,
+    /// The daemon's theme, read on each icon request.
+    theme: SharedTheme,
 }
 
 impl SniItem {
@@ -253,11 +257,10 @@ impl SniItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let theme = crate::modules::classic_theme();
         vec![record_glyph(
             GLYPH_SIZE,
             self.is_active(),
-            glyph_color(&theme),
+            glyph_color(&self.theme.get()),
         )]
     }
 
@@ -593,15 +596,18 @@ async fn register_with_retry(connection: Connection) {
 /// this is the daemon's standing tray worker, alongside
 /// [`register_with_retry`] (already finished or still watching by the time
 /// this starts).
-async fn watch_and_emit(item: InterfaceRef<SniItem>, recorder: SharedRecorder) {
+async fn watch_and_emit(item: InterfaceRef<SniItem>, recorder: SharedRecorder, theme: SharedTheme) {
     let mut was_active = crate::dbus::lock_recorder(&recorder).is_active();
+    let mut was_color = glyph_color(&theme.get());
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
         let is_active = crate::dbus::lock_recorder(&recorder).is_active();
-        if is_active == was_active {
+        let color = glyph_color(&theme.get());
+        if is_active == was_active && color == was_color {
             continue;
         }
         was_active = is_active;
+        was_color = color;
 
         let emitter = item.signal_emitter();
         if let Err(err) = SniItem::new_icon(emitter).await {
@@ -628,9 +634,11 @@ pub(crate) async fn install(
     connection: Connection,
     recorder: SharedRecorder,
     events: iced::futures::channel::mpsc::Sender<DaemonEvent>,
+    theme: SharedTheme,
 ) {
     let item = SniItem {
         recorder: recorder.clone(),
+        theme: theme.clone(),
     };
     if let Err(err) = connection.object_server().at(ITEM_OBJECT_PATH, item).await {
         eprintln!("skuggsja: daemon: could not export the tray item: {err}");
@@ -656,7 +664,7 @@ pub(crate) async fn install(
     };
 
     register_with_retry(connection).await;
-    watch_and_emit(item_ref, recorder).await;
+    watch_and_emit(item_ref, recorder, theme).await;
 }
 
 #[cfg(test)]
