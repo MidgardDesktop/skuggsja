@@ -9,7 +9,8 @@
 //! # Time is injected, never read (teaching note, following
 //! `saola-lockscreen::modules::reveal` and `modules::flash`)
 //!
-//! Every duration in this module comes from `theme.motion.toast_*`, and
+//! Every duration in this module comes from the theme (`motion.toast_in`,
+//! `motion.toast_out`) or from `BEHAVIOUR.toast_idle`, and
 //! every `now` is a parameter, never `Instant::now()` called internally —
 //! see [`Toast::elapsed`]/[`ToastStack::update`]. `main.rs` reads the real
 //! clock exactly twice: once when a `CaptureTaken` event pushes a new
@@ -25,7 +26,7 @@
 //! just "the frozen total, plus however long the current interval has run"
 //! — and because a paused toast's `elapsed` stops advancing on its own,
 //! [`ToastStack::update`]'s `Tick` arm (which drops any toast whose
-//! `elapsed` has passed `motion.toast_total`) *automatically* never expires
+//! `elapsed` has passed `motion::toast_total`) *automatically* never expires
 //! a hovered card, with no extra branch to keep in sync.
 //!
 //! Hover pauses **per card**, not the whole stack: the style guide's "hover
@@ -50,38 +51,23 @@
 //! every color it draws (background, text, life rule, shadow) by the
 //! phase's `alpha` instead of wrapping the card in an opacity widget.
 //!
-//! # The two local gaps this hit, upstreamed at saola-theme v0.15.0 (2026-09-06)
+//! # Card styles
 //!
-//! Both were flagged for a future tag bump rather than restyled locally
-//! (AGENTS.md Design language); both are now real tokens/styles and the
-//! local workarounds are gone:
-//!
-//! - **The opaque-ink card.** This module used to hand-compose it
-//!   (`ink_card_style`) because `saola_theme::style::container::card` does
-//!   the *opposite* of what §6 wants — its `Surface::Ink` arm paints an
-//!   **ivory** card, while §6's notification card is solid ink with ivory
-//!   text. [`saola_theme::style::container::notification_card`] is that
-//!   exact recipe now (`palette.ink`, `on_ink.primary`, `radii.card`,
-//!   `shadows.popover`, all alpha-scaled by its own `alpha` argument), and
-//!   [`card_view`] calls it directly.
-//! - **The 36px icon tile and the 3px life rule.** `theme.sizes.icon_tile`/
-//!   `theme.sizes.life_rule` replace what were local literals
-//!   (`ICON_TILE_SIZE`/`LIFE_RULE_HEIGHT`). The life rule itself is now a
-//!   real `iced::widget::progress_bar` styled with
-//!   [`saola_theme::style::notification::life_rule`], rather than a `Space`
-//!   painted to a shrinking width — see [`card_view`]. The `Notice`/
-//!   `Recording` icon tile (the plain placeholder square this crate draws
-//!   until it has a real icon set — see [`ToastKind::Notice`]) is styled
-//!   with [`saola_theme::style::notification::icon_tile`] for the same
-//!   reason; the `Capture`/`Swatch` tiles paint real content of their own
-//!   (a thumbnail, a picked color) and don't use it.
+//! The card, its life rule and the empty icon tile are `libmidgard` styles,
+//! drawn on `Chrome::Shell`'s ground:
+//! [`midgard::style::container::notification_card`],
+//! [`midgard::style::notification::life_rule`] and
+//! [`midgard::style::notification::icon_tile`]. Each scales its own colors by
+//! the `alpha` it is given. The `Capture`/`Swatch` tiles paint real content of
+//! their own (a thumbnail, a picked color) and don't use `icon_tile`.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::{column, container, image, mouse_area, progress_bar, row, text, Space};
 use iced::{Center, Element, Fill, Length, Subscription};
-use saola_theme::{ColorExt, Theme};
+use midgard::theme::{TypeRole, BEHAVIOUR};
+use midgard::{Chrome, ColorExt, Theme};
 
 use crate::capture::Frame;
 
@@ -230,7 +216,7 @@ impl Toast {
     }
 }
 
-/// The whole stack: at most `motion.toast_max_stack` cards, newest last.
+/// The whole stack: at most `BEHAVIOUR.toast_max_stack` cards, newest last.
 #[derive(Debug, Default)]
 pub struct ToastStack {
     toasts: Vec<Toast>,
@@ -264,28 +250,21 @@ impl ToastStack {
     }
 
     /// Push a freshly saved capture onto the stack. If the stack is already
-    /// at `motion.toast_max_stack`, the oldest card is dropped first — §6's
+    /// at `BEHAVIOUR.toast_max_stack`, the oldest card is dropped first — §6's
     /// "stack at most three; the fourth replaces the oldest".
-    pub fn push(&mut self, path: PathBuf, thumbnail: image::Handle, theme: &Theme, now: Instant) {
-        self.push_kind(ToastKind::Capture { path, thumbnail }, theme, now);
+    pub fn push(&mut self, path: PathBuf, thumbnail: image::Handle, now: Instant) {
+        self.push_kind(ToastKind::Capture { path, thumbnail }, now);
     }
 
     /// Push a message with no file behind it — **Stage 11**'s recording
     /// failures ("Recording failed" / the encoder's own last words). Same
     /// timing, same stack rule, same card; see [`ToastKind::Notice`].
-    pub fn push_notice(
-        &mut self,
-        title: impl Into<String>,
-        body: impl Into<String>,
-        theme: &Theme,
-        now: Instant,
-    ) {
+    pub fn push_notice(&mut self, title: impl Into<String>, body: impl Into<String>, now: Instant) {
         self.push_kind(
             ToastKind::Notice {
                 title: title.into(),
                 body: body.into(),
             },
-            theme,
             now,
         );
     }
@@ -294,17 +273,17 @@ impl ToastStack {
     /// half of [`Self::push_notice`]'s failure-toast precedent (PLAN.md task
     /// 3, the finish toast). Same timing, same stack rule, same card; see
     /// [`ToastKind::Recording`].
-    pub fn push_recording(&mut self, path: PathBuf, theme: &Theme, now: Instant) {
-        self.push_kind(ToastKind::Recording { path }, theme, now);
+    pub fn push_recording(&mut self, path: PathBuf, now: Instant) {
+        self.push_kind(ToastKind::Recording { path }, now);
     }
 
     /// Push a `PickColor` result — **Stage 16**. Same timing, same stack
     /// rule, same card; see [`ToastKind::Swatch`].
-    pub fn push_swatch(&mut self, hex: String, rgb: (f64, f64, f64), theme: &Theme, now: Instant) {
-        self.push_kind(ToastKind::Swatch { hex, rgb }, theme, now);
+    pub fn push_swatch(&mut self, hex: String, rgb: (f64, f64, f64), now: Instant) {
+        self.push_kind(ToastKind::Swatch { hex, rgb }, now);
     }
 
-    fn push_kind(&mut self, kind: ToastKind, theme: &Theme, now: Instant) {
+    fn push_kind(&mut self, kind: ToastKind, now: Instant) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         self.toasts.push(Toast {
@@ -314,19 +293,19 @@ impl ToastStack {
             resumed_at: Some(now),
         });
 
-        let max = usize::from(theme.motion.toast_max_stack).max(1);
+        let max = usize::from(BEHAVIOUR.toast_max_stack).max(1);
         while self.toasts.len() > max {
             self.toasts.remove(0);
         }
     }
 
     /// Fold one message into the stack. `theme` is only consulted by the
-    /// `Tick` arm (it needs `motion.toast_total` to know when a card has
+    /// `Tick` arm (it needs `motion::toast_total` to know when a card has
     /// lived its full life).
     pub fn update(&mut self, message: Message, now: Instant, theme: &Theme) -> Action {
         match message {
             Message::Tick => {
-                let total = Duration::from_millis(theme.motion.toast_total.into());
+                let total = Duration::from_millis(midgard::motion::toast_total(theme).into());
                 self.toasts.retain(|toast| toast.elapsed(now) < total);
                 Action::None
             }
@@ -446,9 +425,9 @@ pub enum Message {
 /// why a spacer width stands in for a CSS `translateX`.
 fn phase(theme: &Theme, elapsed: Duration) -> (f32, f32) {
     let card_width = theme.sizes.notification_card_width;
-    let in_dur = Duration::from_millis(theme.motion.toast_in.into());
-    let idle_dur = Duration::from_millis(theme.motion.toast_idle.into());
-    let out_dur = Duration::from_millis(theme.motion.toast_out.into());
+    let in_dur = Duration::from_millis(theme.motion.toast_in.duration.into());
+    let idle_dur = Duration::from_millis(BEHAVIOUR.toast_idle.into());
+    let out_dur = Duration::from_millis(theme.motion.toast_out.duration.into());
 
     if elapsed < in_dur {
         let progress = fraction(elapsed, in_dur);
@@ -463,10 +442,10 @@ fn phase(theme: &Theme, elapsed: Duration) -> (f32, f32) {
 }
 
 /// The life rule's width fraction: `1.0` the instant a card appears,
-/// linearly down to `0.0` at `motion.toast_total` — §5: "a terracotta life
+/// linearly down to `0.0` at `motion::toast_total` — §5: "a terracotta life
 /// rule under the card scales from 1 to 0 over the same span."
 fn life_fraction(theme: &Theme, elapsed: Duration) -> f32 {
-    let total = Duration::from_millis(theme.motion.toast_total.into());
+    let total = Duration::from_millis(midgard::motion::toast_total(theme).into());
     1.0 - fraction(elapsed, total)
 }
 
@@ -482,11 +461,8 @@ fn fraction(elapsed: Duration, total: Duration) -> f32 {
 }
 
 /// One card, fully composed: icon tile, title + right-aligned app name,
-/// body (the file name), and the life rule — §6 verbatim, using the real
-/// `saola_theme::style::container::notification_card`/
-/// `saola_theme::style::notification::{life_rule, icon_tile}` styles this
-/// module used to hand-compose locally (see this module's doc comment for
-/// the upstreaming history).
+/// body (the file name), and the life rule — §6 verbatim, using
+/// `libmidgard`'s own card styles (see this module's doc comment).
 fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Message> {
     let elapsed = toast.elapsed(now);
     let (offset_x, alpha) = phase(theme, elapsed);
@@ -502,18 +478,18 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
     // colors *outside* those three helpers' reach: the header/body text and
     // the life rule's own accent, which the widgets painting them
     // (`text`/`progress_bar`'s `bar`) don't get from a container style.
-    let text_primary = scale_alpha(theme.on_ink.primary.into_iced());
-    let text_tertiary = scale_alpha(theme.on_ink.tertiary.into_iced());
-    let text_secondary = scale_alpha(theme.on_ink.secondary.into_iced());
+    let text_primary = scale_alpha(theme.ground(Chrome::Shell).text.primary.into_iced());
+    let text_tertiary = scale_alpha(theme.ground(Chrome::Shell).text.tertiary.into_iced());
+    let text_secondary = scale_alpha(theme.ground(Chrome::Shell).text.secondary.into_iced());
 
     let card_width = theme.sizes.notification_card_width;
     let icon_tile_size = theme.sizes.icon_tile;
     let padding = theme.sizes.popover_padding;
-    let title_font = saola_theme::convert::ui_font(theme);
-    let body_font = saola_theme::convert::ui_font_regular(theme);
-    let title_size = theme.typography.size.body;
-    let meta_size = theme.typography.size.meta;
-    let body_size = theme.typography.size.secondary;
+    let title_font = midgard::convert::ui_font(theme);
+    let body_font = midgard::convert::ui_font_regular(theme);
+    let title_size = theme.typography.role(TypeRole::Body).size;
+    let meta_size = theme.typography.role(TypeRole::Meta).size;
+    let body_size = theme.typography.role(TypeRole::Secondary).size;
     let gap = theme.sizes.pill_gap;
 
     let (title_text, body_text) = match &toast.kind {
@@ -546,12 +522,16 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
         // No glyph, until this crate has an icon set — see
         // `ToastKind::Notice`'s doc comment. `notification::icon_tile` is
         // the real drop-in for this exact "empty placeholder tile" case (it
-        // was minted for it): `on_ink.fill_subtle`, `radii.tile`, alpha
+        // was minted for it): `fill.subtle`, `radius.tile`, alpha
         // already folded in.
         ToastKind::Notice { .. } | ToastKind::Recording { .. } => container(Space::new())
             .width(Length::Fixed(icon_tile_size))
             .height(Length::Fixed(icon_tile_size))
-            .style(saola_theme::style::notification::icon_tile(theme, alpha))
+            .style(midgard::style::notification::icon_tile(
+                theme,
+                Chrome::Shell,
+                alpha,
+            ))
             .into(),
         // **Stage 16.** Unlike `Notice`/`Recording`, this tile *has* real
         // content to paint with no icon set needed at all: the picked color
@@ -559,7 +539,7 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
         // desaturated swatch mid-fade would misreport the very color the
         // toast exists to show) — so this one keeps its own local style
         // rather than `notification::icon_tile`, which always paints
-        // `on_ink.fill_subtle`.
+        // `fill.subtle`.
         ToastKind::Swatch { rgb, .. } => {
             let (r, g, b) = *rgb;
             let swatch = iced::Color::from_rgb(r as f32, g as f32, b as f32);
@@ -593,10 +573,10 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
 
     // **Stage 16.** PLAN.md task 2: "swatch toast + hex (mono font)" — the
     // one card whose body isn't a filename or free-text message, so it's the
-    // one card that reaches for `saola_theme::convert::mono_font` rather
+    // one card that reaches for `midgard::convert::mono_font` rather
     // than `body_font`.
     let body_display_font = match &toast.kind {
-        ToastKind::Swatch { .. } => saola_theme::convert::mono_font(theme),
+        ToastKind::Swatch { .. } => midgard::convert::mono_font(theme),
         _ => body_font,
     };
     let body = text(body_text)
@@ -621,12 +601,18 @@ fn card_view(theme: &Theme, toast: &Toast, now: Instant) -> Element<'static, Mes
     let life_rule = progress_bar(0.0..=1.0, life)
         .length(Fill)
         .girth(theme.sizes.life_rule)
-        .style(saola_theme::style::notification::life_rule(theme, alpha));
+        .style(midgard::style::notification::life_rule(
+            theme,
+            Chrome::Shell,
+            alpha,
+        ));
 
     let card = container(column![content, life_rule])
         .width(Length::Fixed(card_width))
-        .style(saola_theme::style::container::notification_card(
-            theme, alpha,
+        .style(midgard::style::container::notification_card(
+            theme,
+            Chrome::Shell,
+            alpha,
         ));
 
     let slid = row![Space::new().width(Length::Fixed(offset_x.max(0.0))), card,];
@@ -643,7 +629,7 @@ mod tests {
     use super::*;
 
     fn theme() -> Theme {
-        Theme::saola()
+        crate::modules::classic_theme()
     }
 
     fn synthetic_frame(width: u32, height: u32) -> Frame {
@@ -787,7 +773,6 @@ mod tests {
 
     #[test]
     fn pushing_a_fourth_toast_drops_the_oldest() {
-        let theme = theme();
         let now = Instant::now();
         let mut stack = ToastStack::default();
         let thumb = thumbnail_handle(&synthetic_frame(4, 4), 36);
@@ -796,7 +781,6 @@ mod tests {
             stack.push(
                 PathBuf::from(format!("/tmp/shot-{n}.webp")),
                 thumb.clone(),
-                &theme,
                 now,
             );
         }
@@ -826,13 +810,11 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/shot.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
         stack.push_notice(
             "Recording failed",
             "ffmpeg exited with status 1: No space left on device",
-            &theme,
             now,
         );
         assert_eq!(stack.len(), 2);
@@ -859,9 +841,9 @@ mod tests {
         let theme = theme();
         let now = Instant::now();
         let mut stack = ToastStack::default();
-        stack.push_notice("Recording failed", "disk full", &theme, now);
+        stack.push_notice("Recording failed", "disk full", now);
 
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
         stack.update(Message::Tick, now + total / 2, &theme);
         assert_eq!(stack.len(), 1);
         stack.update(
@@ -882,11 +864,10 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/a.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
 
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
         let action = stack.update(Message::Tick, now + total, &theme);
 
         assert_eq!(action, Action::None);
@@ -901,14 +882,13 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/a.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
         let id = stack.toasts[0].id;
 
         let _ = stack.update(Message::Hovered(id), now + Duration::from_secs(1), &theme);
 
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
         let far_future = now + total * 10;
         let _ = stack.update(Message::Tick, far_future, &theme);
 
@@ -927,7 +907,6 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/a.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
         let id = stack.toasts[0].id;
@@ -935,7 +914,7 @@ mod tests {
         let _ = stack.update(Message::Hovered(id), now + Duration::from_secs(1), &theme);
         let _ = stack.update(Message::Unhovered(id), now + Duration::from_secs(4), &theme);
 
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
         let far_future = now + total * 10;
         let _ = stack.update(Message::Tick, far_future, &theme);
 
@@ -950,7 +929,6 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/click-me.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
         let id = stack.toasts[0].id;
@@ -968,7 +946,6 @@ mod tests {
         stack.push(
             PathBuf::from("/tmp/a.webp"),
             thumbnail_handle(&synthetic_frame(4, 4), 36),
-            &theme,
             now,
         );
 
@@ -982,7 +959,7 @@ mod tests {
     #[test]
     fn phase_slides_in_from_a_full_card_width_to_zero() {
         let theme = theme();
-        let in_dur = Duration::from_millis(theme.motion.toast_in.into());
+        let in_dur = Duration::from_millis(theme.motion.toast_in.duration.into());
 
         let (offset_start, alpha_start) = phase(&theme, Duration::ZERO);
         assert_eq!(offset_start, theme.sizes.notification_card_width);
@@ -996,8 +973,8 @@ mod tests {
     #[test]
     fn phase_is_fully_visible_and_stationary_at_rest() {
         let theme = theme();
-        let in_dur = Duration::from_millis(theme.motion.toast_in.into());
-        let idle_dur = Duration::from_millis(theme.motion.toast_idle.into());
+        let in_dur = Duration::from_millis(theme.motion.toast_in.duration.into());
+        let idle_dur = Duration::from_millis(BEHAVIOUR.toast_idle.into());
 
         let (offset, alpha) = phase(&theme, in_dur + idle_dur / 2);
         assert_eq!(offset, 0.0);
@@ -1007,7 +984,7 @@ mod tests {
     #[test]
     fn phase_fades_to_zero_by_the_end_of_the_total_span() {
         let theme = theme();
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
 
         let (offset, alpha) = phase(&theme, total);
         assert_eq!(offset, 0.0);
@@ -1017,7 +994,7 @@ mod tests {
     #[test]
     fn life_fraction_counts_down_from_one_to_zero_over_the_total_span() {
         let theme = theme();
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
 
         assert_eq!(life_fraction(&theme, Duration::ZERO), 1.0);
         assert_eq!(life_fraction(&theme, total), 0.0);

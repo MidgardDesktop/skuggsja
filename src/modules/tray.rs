@@ -44,9 +44,9 @@
 //! procedurally, straight into SNI's `IconPixmap` wire format: a filled
 //! terracotta circle while recording, an outlined (unfilled) one at rest —
 //! the same accent-fills-when-live idiom every other Saola control uses
-//! (`"On, selected, focused, live"` — `saola_theme::tokens::Palette::accent`'s
-//! own doc comment), read directly off `Theme::saola()` so no color is
-//! hardcoded here either.
+//! ("on, selected, focused, live"), read from the theme as
+//! `interaction.active` on `Chrome::Shell`'s ground, so no color is hardcoded
+//! here either.
 //!
 //! # Elapsed time: `Title`/`ToolTip`, not a live push (PLAN.md task 2)
 //!
@@ -97,6 +97,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use midgard::Chrome;
 use serde::Serialize;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type, Value};
@@ -155,7 +156,7 @@ type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
 /// Pure and deterministic — no bus, no theme lookup, no file I/O — so it is
 /// unit-tested directly rather than only ever exercised over a live
 /// connection.
-fn record_glyph(size: i32, filled: bool, color: saola_theme::tokens::Color) -> (i32, i32, Vec<u8>) {
+fn record_glyph(size: i32, filled: bool, color: midgard::theme::Color) -> (i32, i32, Vec<u8>) {
     // A little inset from the full square so the glyph doesn't touch the
     // edges of whatever cell the host draws it in, and a stroke width for
     // the idle ring that reads clearly at this size without looking like a
@@ -247,11 +248,11 @@ impl SniItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let theme = saola_theme::Theme::saola();
+        let theme = crate::modules::classic_theme();
         vec![record_glyph(
             GLYPH_SIZE,
             self.is_active(),
-            theme.palette.accent,
+            theme.ground(Chrome::Shell).interaction.active,
         )]
     }
 
@@ -657,8 +658,11 @@ pub(crate) async fn install(
 mod tests {
     use super::*;
 
-    fn terracotta() -> saola_theme::tokens::Color {
-        saola_theme::Theme::saola().palette.accent
+    fn terracotta() -> midgard::theme::Color {
+        crate::modules::classic_theme()
+            .ground(Chrome::Shell)
+            .interaction
+            .active
     }
 
     // -- record_glyph ---------------------------------------------------
@@ -709,7 +713,7 @@ mod tests {
         // *color's own* channel values, matching the byte order
         // `saola-panel::modules::tray::item::argb_network_to_rgba`'s doc
         // comment documents for the read side.
-        let color = saola_theme::tokens::Color::rgba(0x11, 0x22, 0x33, 0xff);
+        let color = midgard::theme::Color::rgba(0x11, 0x22, 0x33, 0xff);
         let (width, _, pixels) = record_glyph(GLYPH_SIZE, true, color);
         let center = (GLYPH_SIZE / 2) as usize;
         let offset = (center * width as usize + center) * 4;

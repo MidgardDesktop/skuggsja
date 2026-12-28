@@ -50,7 +50,8 @@ use std::time::{Duration, Instant};
 
 use iced::widget::{container, text};
 use iced::{Element, Length, Subscription};
-use saola_theme::{ColorExt, Theme};
+use midgard::theme::TypeRole;
+use midgard::{Chrome, ColorExt, Theme};
 
 /// How often the countdown redraws while active. The numeral itself only
 /// needs to change once a second, but ticking a little faster keeps the
@@ -136,15 +137,15 @@ impl Countdown {
 
         let pill = container(
             text(seconds.to_string())
-                .font(saola_theme::convert::ui_font(theme))
-                .size(theme.typography.size.dialog_title)
-                .color(theme.on_ink.primary.into_iced()),
+                .font(midgard::convert::ui_font(theme))
+                .size(theme.typography.role(TypeRole::DialogTitle).size)
+                .color(theme.ground(Chrome::Shell).text.primary.into_iced()),
         )
         .width(Length::Fixed(theme.sizes.hit_target_touch * 1.5))
         .height(Length::Fixed(theme.sizes.hit_target_touch))
         .align_x(iced::Center)
         .align_y(iced::Center)
-        .style(saola_theme::style::container::popover(theme));
+        .style(midgard::style::container::popover(theme, Chrome::Shell));
 
         container(pill)
             .width(Length::Fill)
