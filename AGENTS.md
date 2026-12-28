@@ -21,7 +21,8 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > the same type with the `Canvas` scrim. The annotation choices are `Accent`
 > (`interaction.active`, with `on_active` for the number on a step badge),
 > `Dark` and `Light` (the darker and the lighter of the window ground's
-> `text.primary` and `surface.base`). A change to how something is drawn is
+> `text.primary` and `surface.base`). The capture flash is the lighter of the
+> shell ground's two, from the same `modules::dark_and_light`. A change to how something is drawn is
 > tested against `modules::every_theme()`: Classic and Index, light and dark.
 >
 > **2026-12-28, issue #14**: the design system is now the `libmidgard` crate

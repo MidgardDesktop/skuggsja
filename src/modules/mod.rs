@@ -39,8 +39,8 @@ pub mod recorder;
 pub mod toast;
 pub mod tray;
 
-use midgard::theme::Mode;
-use midgard::Theme;
+use midgard::theme::{Color, Mode};
+use midgard::{Chrome, Theme};
 
 /// The one theme both processes draw with: Classic in light mode, which is a
 /// dark ground for shell chrome (`Chrome::Shell`) and an ivory one for windows
@@ -50,6 +50,20 @@ use midgard::Theme;
 /// a different look.
 pub fn classic_theme() -> Theme {
     Theme::classic(Mode::Light)
+}
+
+/// The darker and the lighter of a ground's text and background colors, in
+/// that order. The two swap between light and dark mode, so anything that
+/// needs a dark or a light color whatever the theme sorts them by brightness.
+pub(crate) fn dark_and_light(theme: &Theme, chrome: Chrome) -> (Color, Color) {
+    let ground = theme.ground(chrome);
+    let brightness = |color: Color| u32::from(color.r) + u32::from(color.g) + u32::from(color.b);
+    let (text, base) = (ground.text.primary, ground.surface.base);
+    if brightness(text) <= brightness(base) {
+        (text, base)
+    } else {
+        (base, text)
+    }
 }
 
 /// The themes a change to how something is drawn is tested against: both
@@ -67,8 +81,6 @@ pub(crate) fn every_theme() -> [(&'static str, Theme); 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use midgard::theme::Color;
-    use midgard::Chrome;
 
     #[test]
     fn shell_chrome_is_dark_and_app_windows_are_ivory() {

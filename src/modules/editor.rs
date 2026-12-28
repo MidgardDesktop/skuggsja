@@ -464,15 +464,7 @@ pub struct ColorPalette {
 impl ColorPalette {
     fn from_theme(theme: &Theme) -> Self {
         let ground = theme.ground(Chrome::Window);
-        // Text and background swap between light and dark mode, so sort them
-        // by brightness to keep "Dark" dark and "Light" light.
-        let brightness = |color: midgard::theme::Color| {
-            u32::from(color.r) + u32::from(color.g) + u32::from(color.b)
-        };
-        let (mut dark, mut light) = (ground.text.primary, ground.surface.base);
-        if brightness(dark) > brightness(light) {
-            std::mem::swap(&mut dark, &mut light);
-        }
+        let (dark, light) = crate::modules::dark_and_light(theme, Chrome::Window);
         ColorPalette {
             accent: ground.interaction.active,
             on_accent: ground.interaction.on_active,
