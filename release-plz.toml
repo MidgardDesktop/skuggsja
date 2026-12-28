@@ -17,6 +17,9 @@ features_always_increment_minor = true
 # checks out the latest tag and passes it as `--registry-manifest-path`, which
 # gives release-plz its released baseline without ever running `cargo package`
 # (see .github/workflows/release-plz.yml).
+# Only commits that reach the changelog open a release PR. Without this, a push
+# of nothing but chore, docs or ci commits proposes an empty release.
+release_commits = "^(security|remove|deprecate|feat|fix|perf|refactor|revert)|^\\w+(\\(.*\\))?!"
 # cargo-semver-checks needs a crates.io baseline to diff against — enable if we publish.
 semver_check = false
 # GitHub release + tag when the version changes.
