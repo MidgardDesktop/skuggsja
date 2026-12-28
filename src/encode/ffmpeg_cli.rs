@@ -239,7 +239,7 @@ fn run_probe(device: &Path, encoder: VideoEncoder) -> bool {
 
 /// Resolve `preset` to a concrete encoder and device on *this* machine.
 ///
-/// `requested` is `capture.toml`'s `vaapi-device` override. A node that
+/// `requested` is `config.toml`'s `vaapi-device` override. A node that
 /// exists is used **on its own** (so the override genuinely overrides rather
 /// than merely reordering); a node that doesn't exist warns and falls back to
 /// full enumeration, per this repo's per-knob warn-and-default convention —
@@ -254,7 +254,7 @@ pub fn choose_encoder(
         Some(path) if path.exists() => vec![path.to_path_buf()],
         Some(path) => {
             eprintln!(
-                "skuggsja: capture.toml: vaapi-device {} does not exist — probing every \
+                "skuggsja: config.toml: [capture] vaapi-device {} does not exist — probing every \
                  /dev/dri/renderD* instead",
                 path.display()
             );
@@ -294,7 +294,7 @@ impl FfmpegSink {
     /// Spawn ffmpeg for `spec` with the device choice already made.
     ///
     /// The choice is an argument rather than something this constructor works
-    /// out, because it depends on `capture.toml`'s `vaapi-device` override and
+    /// out, because it depends on `config.toml`'s `vaapi-device` override and
     /// this module deliberately reads no config — [`choose_encoder`] is the
     /// other half, and the daemon calls the two in sequence.
     ///

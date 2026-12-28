@@ -177,7 +177,7 @@ pub fn window_mode_from_action(action: Option<&cli::WindowAction>) -> WindowMode
 /// ([`editor_window_size`]) instead of reusing the Main tab's; `mode` is
 /// already available here (a plain enum, not yet boxed into the boot
 /// closure), so the branch costs nothing.
-pub fn run(mode: WindowMode) -> iced::Result {
+pub fn run(mode: WindowMode, config_dir: Option<PathBuf>) -> iced::Result {
     let theme = classic_theme();
     let default_font = midgard::convert::ui_font(&theme);
     let (size, resizable) = match &mode {
@@ -188,7 +188,9 @@ pub fn run(mode: WindowMode) -> iced::Result {
         WindowMode::Edit(_) => (editor_window_size(&theme), true),
     };
 
-    iced::application(move || App::boot(mode.clone()), App::update, App::view)
+    let boot = move || App::boot(mode.clone(), config_dir.as_deref());
+
+    iced::application(boot, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
         .theme(App::theme)
@@ -291,7 +293,7 @@ impl AudioChoice {
     }
 
     /// **Stage 13.** The inverse, for seeding the picker from
-    /// `capture.toml`'s own `audio` knob at boot — so the window opens on
+    /// `config.toml`'s own `audio` knob at boot — so the window opens on
     /// whatever a bare `record start` would have done, exactly like the
     /// delay/cursor/format/preset pickers already do.
     fn from_option(source: Option<AudioSource>) -> Self {
@@ -389,9 +391,9 @@ struct App {
 }
 
 impl App {
-    fn boot(mode: WindowMode) -> (App, Task<Message>) {
+    fn boot(mode: WindowMode, config_dir: Option<&Path>) -> (App, Task<Message>) {
         let theme = classic_theme();
-        let config = CaptureConfig::load(CaptureConfig::resolve_path(None).as_deref());
+        let config = CaptureConfig::load(config_dir);
 
         let view = match &mode {
             WindowMode::Main => ViewState::Main,
@@ -875,7 +877,7 @@ impl App {
                 // through `RecordOptions::to_dbus_options` in Stage 9; what
                 // changed is that the daemon now resolves it to real pulse
                 // sources instead of refusing the call. Its initial value
-                // comes from `capture.toml`'s `audio` knob (`App::boot`), and
+                // comes from `config.toml`'s `audio` knob (`App::boot`), and
                 // a device that isn't there degrades the recording to
                 // video-only with a warning toast rather than failing the
                 // button (`dbus::CaptureService::resolve_audio`) — so there
@@ -1136,7 +1138,7 @@ fn resolve_capture_options(
 /// else comes from `config` unchanged, which is the same thing
 /// `cli::RecordOptions::resolve` does for the `record` verb — **Stage 11**
 /// added three such fields (`cursor`, `output_dir`, `vaapi_device`), and they
-/// are read from the same `capture.toml` this process already loaded at boot
+/// are read from the same `config.toml` this process already loaded at boot
 /// rather than re-derived, so the app window and the CLI start identical
 /// recordings.
 ///
@@ -1161,7 +1163,7 @@ fn record_options(
         // a terminal diagnostic that never reaches the daemon, so there is
         // nothing here for it to mean.
         // **Stage 13.** The device knobs and the A/V calibration offset come
-        // from the same `capture.toml` this process loaded at boot, for the
+        // from the same `config.toml` this process loaded at boot, for the
         // same reason `cursor`/`output_dir`/`vaapi_device` do: the daemon
         // reads no config of its own, so whatever the app window does not
         // send, the recording does not get.

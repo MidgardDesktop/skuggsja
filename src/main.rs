@@ -88,10 +88,12 @@ use config::CaptureConfig;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // So that a window this process opens reads the same config folder.
+    config::remember_cli_dir(cli.config_dir.as_deref());
 
     match cli.command {
         Command::Daemon => run_daemon(),
-        Command::Window { action } => run_window(action.as_ref()),
+        Command::Window { action } => run_window(cli.config_dir.as_deref(), action.as_ref()),
         Command::Shot(args) => report(run_shot(cli.config_dir.as_deref(), args)),
         Command::Record(args) => report(run_record(cli.config_dir.as_deref(), args)),
         Command::PickColor => report(run_pick_color()),
@@ -199,15 +201,6 @@ impl From<dbus::ClientError> for CliRunError {
     }
 }
 
-/// `capture.toml`, resolved and loaded exactly once per CLI-verb
-/// invocation. `config_dir` is `Cli::config_dir` (the `--config-dir`
-/// override, a global flag so it works before or after the subcommand —
-/// see `cli::Cli`'s doc comment).
-fn load_config(config_dir: Option<&Path>) -> CaptureConfig {
-    let path = CaptureConfig::resolve_path(config_dir);
-    CaptureConfig::load(path.as_deref())
-}
-
 /// Runs `future` to completion on a fresh, single-purpose `tokio::Runtime`.
 ///
 /// Teaching note (why this is still "one runtime" — CLAUDE.md's binding
@@ -249,7 +242,7 @@ async fn connect_to_daemon() -> Result<zbus::Connection, CliRunError> {
 /// only differences are where they run and who owns the clipboard
 /// afterwards; see `storage::ClipboardOwner`.
 fn run_shot(config_dir: Option<&Path>, args: cli::ShotArgs) -> Result<String, CliRunError> {
-    let config = load_config(config_dir);
+    let config = CaptureConfig::load(config_dir);
     let options = cli::CaptureOptions::resolve(&config, &args)?;
 
     if options.no_daemon {
@@ -318,7 +311,7 @@ fn run_clipboard_serve(mime: &str) -> ExitCode {
 /// the property reads as "not recording", so a toggle degrades to a start,
 /// which is the same behaviour Stage 10 shipped.
 fn run_record(config_dir: Option<&Path>, args: cli::RecordArgs) -> Result<String, CliRunError> {
-    let config = load_config(config_dir);
+    let config = CaptureConfig::load(config_dir);
     let options = cli::RecordOptions::resolve(&config, &args)?;
 
     // **Stage 10.** `--dry-run` short-circuits before any daemon contact —
@@ -473,9 +466,9 @@ fn run_open() -> Result<String, CliRunError> {
 /// hide-until-reply capture flow, and the `edit <path>` stub editor).
 /// Blocks for the window's whole life, same as `run_daemon` blocks for the
 /// daemon's.
-fn run_window(action: Option<&cli::WindowAction>) -> ExitCode {
+fn run_window(config_dir: Option<&Path>, action: Option<&cli::WindowAction>) -> ExitCode {
     let mode = modules::app::window_mode_from_action(action);
-    match modules::app::run(mode) {
+    match modules::app::run(mode, config_dir.map(Path::to_path_buf)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("skuggsja: window: {err}");
@@ -559,8 +552,8 @@ fn run_daemon() -> ExitCode {
 /// walked for both surfaces this stage adds. Ten items, in order:
 ///
 /// **The flash** (`modules::flash`):
-/// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's `control.rest`
-///    (ivory) at a fading opacity, which is the point: a camera flash reads as a wash of
+/// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's lighter color
+///    (ivory in Classic) at a fading opacity, which is the point: a camera flash reads as a wash of
 ///    light, not a shell-chrome surface.
 /// 2. Terracotta element? None, and correctly so — the flash has zero
 ///    interactive elements to accent.
@@ -1417,6 +1410,7 @@ fn overlay_event_subscription() -> Subscription<Message> {
 pub(crate) fn spawn_editor(path: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     std::process::Command::new(exe)
+        .args(config::forwarded_args())
         .arg("window")
         .arg("edit")
         .arg(path)

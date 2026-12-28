@@ -113,6 +113,7 @@ use std::sync::Arc;
 
 use iced::widget::{button, canvas, column, container, image, row, scrollable, text, text_input};
 use iced::{mouse, Center, Element, Length, Padding, Point, Rectangle, Size, Task};
+use midgard::canvas::{ScrimKind, SelectionChrome};
 use midgard::theme::TypeRole;
 use midgard::{Chrome, ColorExt, Theme};
 
@@ -405,65 +406,79 @@ fn line_tool_shape(tool: LineTool, anchor: Point, current: Point) -> Shape {
     }
 }
 
-/// The restrained three-color set the style guide's own "terracotta
-/// default; ink/ivory alternates" line (CLAUDE.md, this stage's task 1)
-/// asks for — resolved against a [`ColorPalette`] rather than a `Theme`
-/// directly, so [`compose`] and every `paint_*` function underneath it stay
-/// theme-free and unit-testable with synthetic colors (see [`ColorPalette`]'s
-/// own doc comment).
+/// The three colors an annotation can be drawn in: the theme's accent (the
+/// default), and a dark and a light one for when the accent would not stand
+/// out. Named for what they do, not for a color, because the theme decides the
+/// color. Resolved against a [`ColorPalette`] rather than a `Theme` directly,
+/// so [`compose`] and every `paint_*` function underneath it stay theme-free
+/// and unit-testable with synthetic colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationColor {
-    Terracotta,
-    Ink,
-    Ivory,
+    Accent,
+    Dark,
+    Light,
 }
 
 impl AnnotationColor {
     pub const ALL: [AnnotationColor; 3] = [
-        AnnotationColor::Terracotta,
-        AnnotationColor::Ink,
-        AnnotationColor::Ivory,
+        AnnotationColor::Accent,
+        AnnotationColor::Dark,
+        AnnotationColor::Light,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            AnnotationColor::Terracotta => "Terracotta",
-            AnnotationColor::Ink => "Ink",
-            AnnotationColor::Ivory => "Ivory",
+            AnnotationColor::Accent => "Accent",
+            AnnotationColor::Dark => "Dark",
+            AnnotationColor::Light => "Light",
         }
     }
 
     fn resolve(self, palette: ColorPalette) -> midgard::theme::Color {
         match self {
-            AnnotationColor::Terracotta => palette.terracotta,
-            AnnotationColor::Ink => palette.ink,
-            AnnotationColor::Ivory => palette.ivory,
+            AnnotationColor::Accent => palette.accent,
+            AnnotationColor::Dark => palette.dark,
+            AnnotationColor::Light => palette.light,
         }
     }
 }
 
-/// The three real token colors a [`Shape`] can be painted in, resolved once
-/// from the theme's window ground at the GUI edge ([`EditorState::new`])
-/// and threaded through as plain `Copy` data from there on. Every pure
-/// function below this line — [`compose`], every `paint_*` — takes a
-/// `ColorPalette`, never a `Theme`, which is what lets their tests build a
-/// synthetic palette with arbitrary colors and assert exact output bytes
-/// with zero dependency on `libmidgard`'s theme at all.
+/// The theme colors a [`Shape`] can be painted in, copied from the theme's
+/// window ground once when a file loads ([`EditorState::load`]). An open
+/// document keeps them, so a color already placed never changes under the
+/// user. Every pure function below this line ([`compose`], every `paint_*`)
+/// takes a `ColorPalette`, never a `Theme`, which is what lets their tests
+/// build a synthetic palette and assert exact output bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    pub terracotta: midgard::theme::Color,
-    pub ink: midgard::theme::Color,
-    pub ivory: midgard::theme::Color,
+    /// `interaction.active`.
+    pub accent: midgard::theme::Color,
+    /// `interaction.on_active`: what is written on top of `accent`.
+    pub on_accent: midgard::theme::Color,
+    /// The darker of `text.primary` and `surface.base`.
+    pub dark: midgard::theme::Color,
+    /// The lighter of `text.primary` and `surface.base`.
+    pub light: midgard::theme::Color,
 }
 
 impl ColorPalette {
     fn from_theme(theme: &Theme) -> Self {
+        let ground = theme.ground(Chrome::Window);
+        let (dark, light) = crate::modules::dark_and_light(theme, Chrome::Window);
         ColorPalette {
-            terracotta: theme.ground(Chrome::Window).interaction.active,
-            ink: theme.ground(Chrome::Window).text.primary,
-            ivory: theme.ground(Chrome::Window).surface.base,
+            accent: ground.interaction.active,
+            on_accent: ground.interaction.on_active,
+            dark,
+            light,
         }
     }
+}
+
+/// The values the canvas draws its own chrome with (the selected annotation's
+/// outline, and the dimming around a Crop or redaction drag). The radius is
+/// zero because both outline an exact pixel rectangle.
+fn canvas_chrome(theme: &Theme) -> SelectionChrome {
+    SelectionChrome::new(theme, Chrome::Window, ScrimKind::Canvas).with_radius(0.0)
 }
 
 /// The closed set of stroke widths a new annotation is drawn at — a
@@ -852,7 +867,7 @@ impl EditorModel {
             next_id: 0,
             next_step: 1,
             tool: Tool::Select,
-            current_color: AnnotationColor::Terracotta,
+            current_color: AnnotationColor::Accent,
             current_width: StrokeWidth::Medium,
             // Overwritten by `EditorState::load` via `set_text_size` with a
             // real `TextSizeScale::resolve` value the moment a `Theme` is
@@ -1436,8 +1451,8 @@ fn compose(
 
 /// Takes the whole `Annotation` (not just its `Shape`) — Stage 14's original
 /// signature took a pre-resolved `color`, which worked while every shape
-/// used `annotation.color`; `Step`'s badge is fixed terracotta-disc/
-/// ivory-numeral regardless of the color picker (see `Tool::Step`'s doc
+/// used `annotation.color`; `Step`'s badge is fixed accent-disc/
+/// on-accent-numeral regardless of the color picker (see `Tool::Step`'s doc
 /// comment), so this needs the whole [`ColorPalette`], not one color
 /// resolved from it ahead of time.
 fn paint_shape(
@@ -1486,7 +1501,7 @@ fn paint_shape(
     }
 }
 
-/// A numbered-step badge: a filled terracotta disc plus a centered ivory
+/// A numbered-step badge: a filled accent disc plus a centered on-accent
 /// numeral — deliberately **not** `annotation.color`-driven (see `Tool::
 /// Step`'s doc comment: this is a fixed two-tone badge, the same "solid
 /// icon" posture CLAUDE.md's design language reserves for record/stop/play,
@@ -1506,7 +1521,7 @@ fn paint_step_badge(
         height,
         position,
         STEP_BADGE_RADIUS,
-        palette.terracotta,
+        palette.accent,
     );
     let label = number.to_string();
     let font_size = STEP_BADGE_RADIUS * STEP_BADGE_FONT_RATIO;
@@ -1518,7 +1533,7 @@ fn paint_step_badge(
             content: &label,
             family: font_family,
             size_px: font_size,
-            color: palette.ivory,
+            color: palette.on_accent,
             position,
             align: TextRasterAlign::Center,
         },
@@ -2228,7 +2243,7 @@ fn load_canvas(path: &Path) -> Result<Frame, String> {
 }
 
 /// Infers the format a path implies from its extension, falling back to
-/// `default` (the loaded `capture.toml`'s own `image-format`) for anything
+/// `default` (the loaded `config.toml`'s own `image-format`) for anything
 /// else — including no extension at all, which a hand-typed Save As path is
 /// entirely likely to have.
 fn format_for_path(path: &Path, default: ImageFormat) -> ImageFormat {
@@ -2241,7 +2256,7 @@ fn format_for_path(path: &Path, default: ImageFormat) -> ImageFormat {
 
 /// Parses the export panel's free-text quality field (see
 /// [`EditorState::export_quality_text`]) into a `1..=100` WebP quality,
-/// falling back to `default` (the loaded `capture.toml`'s `webp-quality`)
+/// falling back to `default` (the loaded `config.toml`'s `webp-quality`)
 /// for anything that doesn't parse as a whole number — empty, garbage, or a
 /// value so large `as u8` would misbehave (`u32` first, *then* clamped,
 /// specifically so a huge number like `"99999"` clamps to `100` instead of
@@ -2316,7 +2331,7 @@ pub struct EditorState {
     text_sizes: TextSizeScale,
     webp_quality: u8,
     /// The export panel's format picker (PLAN.md Stage 15's "format
-    /// (WebP/PNG)") — starts at `default_format` (the loaded `capture.toml`'s
+    /// (WebP/PNG)") — starts at `default_format` (the loaded `config.toml`'s
     /// own knob) and from then on is a plain user choice, independent of it.
     /// Governs Save/Save As only: [`format_for_path`] still lets an
     /// explicit `.png`/`.webp` typed into Save As win outright (unchanged
@@ -2735,13 +2750,9 @@ impl EditorState {
             selected: self.model.selected(),
             interaction: self.model.interaction_snapshot(),
             palette: self.palette,
-            accent: theme.ground(Chrome::Window).interaction.active.into_iced(),
+            chrome: canvas_chrome(theme),
             text_font: midgard::convert::ui_font(theme),
             last_pointer: self.model.pointer,
-            dash_segments: [
-                theme.sizes.selection_dash_fill,
-                theme.sizes.selection_dash_gap,
-            ],
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -2871,8 +2882,8 @@ impl EditorModel {
     }
 }
 
-/// One §11-style pill button (an ivory `button::rest`, or — when `primary`
-/// — the one terracotta `button::active` a surface is allowed per CLAUDE.md
+/// One §11-style pill button (a `button::rest`, or — when `primary`
+/// — the one accent `button::active` a surface is allowed per CLAUDE.md
 /// Design language's "at most one terracotta element" rule; `Save` is that
 /// element here, matching the live action other surfaces already pick — the
 /// overlay's Capture button, the main window's Capture/Start Recording
@@ -2999,7 +3010,8 @@ struct EditorCanvas {
     selected: Option<AnnotationId>,
     interaction: InteractionSnapshot,
     palette: ColorPalette,
-    accent: iced::Color,
+    /// See [`canvas_chrome`].
+    chrome: SelectionChrome,
     /// The theme's UI font — [`draw_shape`]'s Text/Step arms need a real
     /// `iced::Font`, not just a color, since (unlike every Stage 14 shape)
     /// they render glyphs. Resolved once in [`EditorState::canvas_view`],
@@ -3013,11 +3025,6 @@ struct EditorCanvas {
     /// left the canvas widget's bounds) — see [`EditorModel::pointer`]'s doc
     /// comment.
     last_pointer: Option<Point>,
-    /// The selected-annotation highlight's dashed pattern —
-    /// `[sizes.selection_dash_fill, sizes.selection_dash_gap]`, the same
-    /// token `modules::overlay`'s own selection edge uses (see
-    /// [`draw_selection_highlight`]'s doc comment).
-    dash_segments: [f32; 2],
 }
 
 impl EditorCanvas {
@@ -3096,7 +3103,7 @@ impl canvas::Program<Message> for EditorCanvas {
                 self.text_font,
             );
             if Some(annotation.id) == self.selected {
-                draw_selection_highlight(&mut frame, fit, shape, self.accent, self.dash_segments);
+                draw_selection_highlight(&mut frame, fit, shape, self.chrome);
             }
         }
 
@@ -3111,7 +3118,7 @@ impl canvas::Program<Message> for EditorCanvas {
                     &mut frame,
                     fit,
                     &shape,
-                    self.accent,
+                    self.chrome.accent,
                     4.0,
                     self.palette,
                     self.text_font,
@@ -3125,7 +3132,7 @@ impl canvas::Program<Message> for EditorCanvas {
                     &mut frame,
                     fit,
                     &shape,
-                    self.accent,
+                    self.chrome.accent,
                     4.0,
                     self.palette,
                     self.text_font,
@@ -3137,7 +3144,7 @@ impl canvas::Program<Message> for EditorCanvas {
                     fit,
                     rect_from_corners(*anchor, *current),
                     bounds.size(),
-                    self.accent,
+                    self.chrome,
                 );
             }
             Interaction::Redacting {
@@ -3148,7 +3155,7 @@ impl canvas::Program<Message> for EditorCanvas {
                     fit,
                     rect_from_corners(*anchor, *current),
                     bounds.size(),
-                    self.accent,
+                    self.chrome,
                 );
             }
             _ => {}
@@ -3281,11 +3288,11 @@ fn draw_shape(
             let view_position = fit.to_view(*position);
             let radius = STEP_BADGE_RADIUS * fit.scale;
             let disc = canvas::Path::circle(view_position, radius);
-            frame.fill(&disc, palette.terracotta.into_iced());
+            frame.fill(&disc, palette.accent.into_iced());
             frame.fill_text(canvas::Text {
                 content: number.to_string(),
                 position: view_position,
-                color: palette.ivory.into_iced(),
+                color: palette.on_accent.into_iced(),
                 size: iced::Pixels(
                     (STEP_BADGE_RADIUS * STEP_BADGE_FONT_RATIO * fit.scale).max(1.0),
                 ),
@@ -3337,92 +3344,42 @@ fn draw_arrowhead(
     frame.fill(&path, color);
 }
 
-/// A dashed bounding-box outline around a selected annotation, in the
-/// style's own accent color — the interactive echo of the toast/overlay's
-/// established "dashed terracotta means this is the thing selected"
-/// language. `dash_segments` is `modules::overlay`'s own
-/// `[sizes.selection_dash_fill, sizes.selection_dash_gap]`, passed in from
-/// [`EditorCanvas`] rather than hardcoded a second time now that a real
-/// token exists for it.
+/// A dashed outline around a selected annotation: the same edge the capture
+/// overlay draws around its selection.
 fn draw_selection_highlight(
     frame: &mut canvas::Frame,
     fit: FitTransform,
     shape: &Shape,
-    accent: iced::Color,
-    dash_segments: [f32; 2],
+    chrome: SelectionChrome,
 ) {
     let bounds = shape_bounds(shape).expand(6.0);
     let top_left = fit.to_view(Point::new(bounds.x, bounds.y));
     let size = Size::new(bounds.width * fit.scale, bounds.height * fit.scale);
-    let path = canvas::Path::rectangle(top_left, size);
-    frame.stroke(
-        &path,
-        canvas::Stroke {
-            style: canvas::Style::Solid(accent),
-            width: 2.0,
-            line_cap: canvas::LineCap::Butt,
-            line_join: canvas::LineJoin::Round,
-            line_dash: canvas::LineDash {
-                segments: &dash_segments,
-                offset: 0,
-            },
-        },
-    );
+    chrome.stroke_dashed_edge(frame, Rectangle::new(top_left, size));
 }
 
-/// The Crop tool's live preview, reused as-is for Blur/Pixelate's own drag
-/// preview since Stage 15 (same "dim everything outside the region, dashed
-/// accent outline" visual language for any tool whose gesture is "drag a
-/// rectangle that will affect exactly this area" — Crop, Blur and Pixelate
-/// all qualify): the same "dim everything outside the selection" scrim
-/// `modules::overlay::SelectionPainter` draws, computed in view-space
-/// directly (four bands around the transformed rectangle) rather than
-/// transforming per-pixel — cheaper, and this surface's dimming amount is
-/// the plain accent color at low opacity rather than a theme scrim token,
-/// since `scrim.capture` is specified for the full-output capture overlay,
-/// not a windowed editor's canvas (a genuine gap this stage didn't upstream —
-/// see the Stage 14 handoff).
+/// The live preview of a Crop, Blur or Pixelate drag: the theme's canvas
+/// scrim everywhere outside the rectangle, and a solid accent outline on it.
 fn draw_region_dimming(
     frame: &mut canvas::Frame,
     fit: FitTransform,
     rect: Rectangle,
     view_size: Size,
-    accent: iced::Color,
+    chrome: SelectionChrome,
 ) {
     let top_left = fit.to_view(Point::new(rect.x, rect.y));
     let size = Size::new(rect.width * fit.scale, rect.height * fit.scale);
-    let dim = iced::Color {
-        a: 0.55,
-        ..iced::Color::BLACK
-    };
-    let band = |frame: &mut canvas::Frame, x: f32, y: f32, w: f32, h: f32| {
-        if w > 0.0 && h > 0.0 {
-            frame.fill_rectangle(Point::new(x, y), Size::new(w, h), dim);
-        }
-    };
-    band(frame, 0.0, 0.0, view_size.width, top_left.y);
-    band(
+    chrome.fill_scrim_around(
         frame,
-        0.0,
-        top_left.y + size.height,
-        view_size.width,
-        (view_size.height - top_left.y - size.height).max(0.0),
-    );
-    band(frame, 0.0, top_left.y, top_left.x, size.height);
-    band(
-        frame,
-        top_left.x + size.width,
-        top_left.y,
-        (view_size.width - top_left.x - size.width).max(0.0),
-        size.height,
+        Rectangle::with_size(view_size),
+        Rectangle::new(top_left, size),
     );
 
-    let outline = canvas::Path::rectangle(top_left, size);
     frame.stroke(
-        &outline,
+        &canvas::Path::rectangle(top_left, size),
         canvas::Stroke {
-            style: canvas::Style::Solid(accent),
-            width: 2.0,
+            style: canvas::Style::Solid(chrome.accent),
+            width: chrome.edge_width,
             line_cap: canvas::LineCap::Butt,
             line_join: canvas::LineJoin::Miter,
             ..canvas::Stroke::default()
@@ -3478,13 +3435,62 @@ pub enum Message {
 mod tests {
     use super::*;
 
-    /// "Ink" and "Ivory" are names the user picks in the toolbar, so they must
-    /// stay the dark and the light one whatever roles the theme calls them.
+    /// Classic light keeps the colors annotations had before they were named
+    /// for their job: saved pictures look the same.
     #[test]
-    fn annotation_ink_is_dark_and_ivory_is_light() {
+    fn classic_light_resolves_each_choice_to_its_color() {
         let palette = ColorPalette::from_theme(&crate::modules::classic_theme());
-        assert_eq!(palette.ink, midgard::theme::Color::rgb(0x0C, 0x0A, 0x00));
-        assert_eq!(palette.ivory, midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0));
+        let resolved = AnnotationColor::ALL.map(|choice| choice.resolve(palette));
+        assert_eq!(
+            resolved,
+            [
+                midgard::theme::Color::rgb(0xA8, 0x5A, 0x28),
+                midgard::theme::Color::rgb(0x0C, 0x0A, 0x00),
+                midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0),
+            ]
+        );
+        assert_eq!(palette.on_accent, palette.light);
+    }
+
+    fn brightness(color: midgard::theme::Color) -> u32 {
+        u32::from(color.r) + u32::from(color.g) + u32::from(color.b)
+    }
+
+    /// A window's text and background swap between light and dark mode, so
+    /// neither can be assumed to be the dark one. The number on a step badge
+    /// has to stand out from its disc in every theme.
+    #[test]
+    fn every_theme_resolves_a_readable_palette() {
+        for (name, theme) in crate::modules::every_theme() {
+            let ground = theme.ground(Chrome::Window);
+            let palette = ColorPalette::from_theme(&theme);
+            assert!(
+                brightness(palette.dark) < brightness(palette.light),
+                "{name}"
+            );
+            assert_eq!(palette.accent, ground.interaction.active, "{name}");
+            assert_eq!(palette.on_accent, ground.interaction.on_active, "{name}");
+            assert_ne!(palette.on_accent, palette.accent, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_canvas_chrome_comes_from_the_theme_in_every_theme() {
+        for (name, theme) in crate::modules::every_theme() {
+            let ground = theme.ground(Chrome::Window);
+            let chrome = canvas_chrome(&theme);
+            assert_eq!(
+                chrome.accent,
+                ground.interaction.active.into_iced(),
+                "{name}"
+            );
+            assert_eq!(chrome.scrim, ground.scrim.canvas.into_iced(), "{name}");
+            assert_eq!(
+                chrome.edge_width, theme.geometry.stroke.window_border,
+                "{name}"
+            );
+            assert_eq!(chrome.radius, 0.0, "{name}");
+        }
     }
 
     fn point(x: f32, y: f32) -> Point {
@@ -3507,9 +3513,10 @@ mod tests {
 
     fn test_palette() -> ColorPalette {
         ColorPalette {
-            terracotta: midgard::theme::Color::rgb(0xC6, 0x71, 0x39),
-            ink: midgard::theme::Color::rgb(0x0C, 0x0A, 0x00),
-            ivory: midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0),
+            accent: midgard::theme::Color::rgb(0xC6, 0x71, 0x39),
+            on_accent: midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0),
+            dark: midgard::theme::Color::rgb(0x0C, 0x0A, 0x00),
+            light: midgard::theme::Color::rgb(0xFF, 0xFF, 0xF0),
         }
     }
 
@@ -3709,14 +3716,14 @@ mod tests {
     #[test]
     fn new_shapes_use_the_current_color_and_width() {
         let mut model = EditorModel::new(tiny_frame(20, 20));
-        model.set_color(AnnotationColor::Ink);
+        model.set_color(AnnotationColor::Dark);
         model.set_width(StrokeWidth::Thick);
         model.set_tool(Tool::Arrow);
         model.pressed(point(0.0, 0.0));
         model.released(point(10.0, 10.0));
 
         let annotation = &model.annotations()[0];
-        assert_eq!(annotation.color, AnnotationColor::Ink);
+        assert_eq!(annotation.color, AnnotationColor::Dark);
         assert_eq!(annotation.stroke_width, StrokeWidth::Thick.pixels());
     }
 
@@ -3946,16 +3953,16 @@ mod tests {
         model.pressed(point(5.0, 5.0));
         model.released(point(5.0, 5.0));
 
-        model.set_color(AnnotationColor::Ivory);
-        assert_eq!(model.annotations()[0].color, AnnotationColor::Ivory);
-        assert_eq!(model.current_color(), AnnotationColor::Ivory);
+        model.set_color(AnnotationColor::Light);
+        assert_eq!(model.annotations()[0].color, AnnotationColor::Light);
+        assert_eq!(model.current_color(), AnnotationColor::Light);
     }
 
     #[test]
     fn changing_color_with_nothing_selected_only_sets_the_default() {
         let mut model = EditorModel::new(tiny_frame(50, 50));
-        model.set_color(AnnotationColor::Ink);
-        assert_eq!(model.current_color(), AnnotationColor::Ink);
+        model.set_color(AnnotationColor::Dark);
+        assert_eq!(model.current_color(), AnnotationColor::Dark);
     }
 
     /// `undo_stack` is a private field, not a production-code accessor —
@@ -4109,7 +4116,7 @@ mod tests {
             shape: Shape::Rectangle {
                 rect: rect(2.0, 2.0, 10.0, 10.0),
             },
-            color: AnnotationColor::Terracotta,
+            color: AnnotationColor::Accent,
             stroke_width: 2.0,
         }];
         let composed = compose(&base, &annotations, test_palette(), TEST_FONT_FAMILY);
@@ -4768,7 +4775,7 @@ mod tests {
     #[test]
     fn raster_text_does_not_panic_on_empty_or_degenerate_input() {
         let mut buf = vec![0u8; 20 * 20 * 4];
-        let color = test_palette().terracotta;
+        let color = test_palette().accent;
         let request = |content: &'static str,
                        family: &'static str,
                        size_px: f32,

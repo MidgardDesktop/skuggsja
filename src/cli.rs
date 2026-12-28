@@ -43,16 +43,17 @@ pub use crate::config::AudioSource;
 #[command(
     name = "skuggsja",
     version,
-    about = "Screenshots and screen recording for the Midgard desktop environment."
+    about = "Screenshots and screen recording for the Midgard desktop environment.",
+    after_help = "Settings are read from the [capture] table of ~/.config/midgard/config.toml."
 )]
 pub struct Cli {
-    /// Read `capture.toml` from this directory instead of the
-    /// `$SAOLA_CONFIG_DIR`/XDG search path — heads
-    /// `config::CaptureConfig::resolve_path`'s precedence chain. `global =
-    /// true` so it can appear either before or after the subcommand
-    /// (`skuggsja --config-dir ~/scratch shot --fullscreen` and
-    /// `skuggsja shot --config-dir ~/scratch --fullscreen` both work),
-    /// matching how `saola-panel` exposes the same knob.
+    /// Read config.toml from this folder instead of $MIDGARD_CONFIG_DIR or
+    /// ~/.config/midgard. Settings are in its [capture] table
+    //
+    // Heads `config::config_folder`'s order. `global = true` so it can appear
+    // either before or after the subcommand (`skuggsja --config-dir ~/scratch
+    // shot --fullscreen` and `skuggsja shot --config-dir ~/scratch
+    // --fullscreen` both work).
     #[arg(long, global = true, value_name = "dir")]
     pub config_dir: Option<PathBuf>,
 
@@ -142,7 +143,7 @@ impl WindowAction {
 }
 
 /// `shot [--fullscreen|--region [--geometry WxH+X+Y]|--window]` plus the
-/// flags Architecture lists as overriding `capture.toml`.
+/// flags Architecture lists as overriding `config.toml`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct ShotArgs {
     /// Capture the whole output. The default when no target flag is given.
@@ -171,15 +172,15 @@ pub struct ShotArgs {
     #[arg(long, value_name = "ID", requires = "window")]
     pub window_id: Option<u64>,
 
-    /// `webp` or `png`. Defaults to `capture.toml`'s `image-format`.
+    /// `webp` or `png`. Defaults to `config.toml`'s `image-format`.
     #[arg(long, value_name = "webp|png")]
     pub format: Option<String>,
-    /// Directory to save into. Defaults to `capture.toml`'s `save-dir`, or
+    /// Directory to save into. Defaults to `config.toml`'s `save-dir`, or
     /// `~/Pictures/Captures` if that's unset too (storage.rs, Stage 5).
     #[arg(long)]
     pub output: Option<PathBuf>,
     /// Countdown before the shutter, in whole seconds. Defaults to
-    /// `capture.toml`'s `delay`.
+    /// `config.toml`'s `delay`.
     #[arg(long)]
     pub delay: Option<u32>,
 
@@ -228,7 +229,7 @@ pub struct RecordStartArgs {
     /// Encoder preset. `av1` is software-encoded (SVT-AV1) and is not
     /// realtime at high resolutions/frame rates — CAPTURE-RESEARCH §3.4
     /// measured 0.58-0.84x at 2560x1600@60; Stage 11 caps it around 30fps.
-    /// Defaults to `capture.toml`'s `video-preset`.
+    /// Defaults to `config.toml`'s `video-preset`.
     #[arg(long, value_name = "hevc|av1|h264")]
     pub preset: Option<String>,
     /// Record audio from the microphone, system output, or both — **real as
@@ -236,8 +237,8 @@ pub struct RecordStartArgs {
     /// ffmpeg's own pulse device list (CAPTURE-RESEARCH §4.4/§4.5: never
     /// hardcoded), and a device that isn't there degrades the recording to
     /// video-only with a warning rather than failing it. Omit for a silent
-    /// recording, or say `none` to override a `capture.toml` that turned
-    /// audio on. Defaults to `capture.toml`'s `audio`.
+    /// recording, or say `none` to override a `config.toml` that turned
+    /// audio on. Defaults to `config.toml`'s `audio`.
     #[arg(long, value_name = "none|mic|system|both")]
     pub audio: Option<String>,
     /// Negotiate a screencast, log the format and frame cadence for five
@@ -424,7 +425,7 @@ fn resolve_bool_override(set_true: bool, set_false: bool, default: bool) -> bool
 }
 
 /// The fully resolved options for one `shot` invocation: every
-/// `capture.toml` knob that applies to a screenshot, with any flag
+/// `config.toml` knob that applies to a screenshot, with any flag
 /// `ShotArgs` carried overriding it. This is what `main.rs`'s dispatch
 /// hands to the D-Bus call (via [`Self::to_dbus_options`]) or to the
 /// in-process path (`--no-daemon`, Stage 5).
@@ -444,7 +445,7 @@ pub struct CaptureOptions {
     pub webp_quality: u8,
     pub png_also: bool,
     /// `None` defers to `storage.rs`'s `~/Pictures/Captures` fallback
-    /// (Stage 5) — neither `capture.toml`'s `save-dir` nor `--output` was
+    /// (Stage 5) — neither `config.toml`'s `save-dir` nor `--output` was
     /// given. Kept as an `Option` all the way through rather than resolved
     /// here, so this module never has to know that fallback path (PLAN.md
     /// assigns it to Stage 5's `storage.rs` alone).
@@ -545,7 +546,7 @@ impl CaptureOptions {
 /// # Why this is deliberately forgiving (teaching note)
 ///
 /// Every value here has already been resolved once, on the *caller's* side,
-/// against that caller's own `capture.toml` — the map is a record of a
+/// against that caller's own `config.toml` — the map is a record of a
 /// decision already made, not user input being validated for the first time.
 /// So a missing or wrong-typed key falls back to the same hardcoded default
 /// [`crate::config::CaptureConfig::default`] uses, rather than failing the
@@ -739,17 +740,17 @@ pub struct RecordOptions {
     /// default `Fullscreen`, for `stop` — `StopRecording` takes no kind.
     pub kind: RecordKind,
     pub preset: VideoPreset,
-    /// Which audio, if any. `--audio` overrides `capture.toml`'s `audio`
+    /// Which audio, if any. `--audio` overrides `config.toml`'s `audio`
     /// knob, and `--audio none` overrides it *back off* — **Stage 13**.
     pub audio: Option<AudioSource>,
-    /// `audio-mic-source` from `capture.toml` — **Stage 13**. Travels over
+    /// `audio-mic-source` from `config.toml` — **Stage 13**. Travels over
     /// the bus for exactly the reason [`Self::vaapi_device`] does: the CLI
     /// process is the one that reads the config (including `--config-dir`),
     /// and the daemon deliberately loads none of its own.
     pub audio_mic_source: Option<String>,
-    /// `audio-system-source` from `capture.toml` — **Stage 13**.
+    /// `audio-system-source` from `config.toml` — **Stage 13**.
     pub audio_system_source: Option<String>,
-    /// `audio-offset` from `capture.toml`, in seconds — **Stage 13**.
+    /// `audio-offset` from `config.toml`, in seconds — **Stage 13**.
     pub audio_offset: f64,
     /// `--dry-run` (Stage 10). **Deliberately absent from
     /// [`Self::to_dbus_options`]**: a dry run never reaches the daemon, so
@@ -771,19 +772,19 @@ pub struct RecordOptions {
     /// `None` with `kind == Window` means "the focused window" — the same
     /// no-picker default `shot --window` uses (CAPTURE-RESEARCH D3).
     pub window_id: Option<u64>,
-    /// `cursor` from `capture.toml` — whether the pointer is composited into
+    /// `cursor` from `config.toml` — whether the pointer is composited into
     /// the cast (`screencast::CursorMode`). **Added in Stage 11.** No CLI
     /// flag of its own yet: `shot`'s `--cursor`/`--no-cursor` live on
     /// `ShotArgs`, and adding the pair to `record` is a Stage 12 UX decision,
     /// not something a recording pipeline needs to invent.
     pub cursor: bool,
-    /// `save-dir` from `capture.toml`. Recordings land beside screenshots —
+    /// `save-dir` from `config.toml`. Recordings land beside screenshots —
     /// see `storage::allocate_recording_path`. **Added in Stage 11.**
     pub output_dir: Option<PathBuf>,
-    /// `vaapi-device` from `capture.toml`. **Added in Stage 11.**
+    /// `vaapi-device` from `config.toml`. **Added in Stage 11.**
     ///
     /// Travels over the bus for the same reason every other knob does: the
-    /// **CLI process** is the one that reads `capture.toml` (including any
+    /// **CLI process** is the one that reads `config.toml` (including any
     /// `--config-dir` override), and the daemon deliberately loads no config
     /// of its own — an option map is "a record of a decision already made"
     /// (see [`CaptureOptions::from_dbus_options`]'s teaching note). Keeping
@@ -813,7 +814,7 @@ impl RecordOptions {
         // word `none` (an explicit "override the config file back off"), and
         // an unrecognized word — which is an *error* rather than a silent
         // fallback, because a script that asked for audio and got a typo must
-        // learn it now, not on playback. `capture.toml`'s own `audio` knob is
+        // learn it now, not on playback. `config.toml`'s own `audio` knob is
         // the default when the flag is absent entirely.
         let audio = match start_args.and_then(|a| a.audio.as_deref()) {
             Some(raw) => crate::config::parse_audio(raw).ok_or_else(|| {
@@ -868,7 +869,7 @@ impl RecordOptions {
     /// The **decode** half of [`Self::to_dbus_options`] — the daemon's
     /// `StartRecording` (Stage 11). Same deliberately forgiving posture as
     /// [`CaptureOptions::from_dbus_options`]: every value was already resolved
-    /// against the caller's own `capture.toml`, so a missing or wrong-typed
+    /// against the caller's own `config.toml`, so a missing or wrong-typed
     /// key falls back to the same default rather than failing the call.
     ///
     /// `kind` is the method's own first argument. **Stage 12** accepts all
@@ -968,7 +969,7 @@ impl RecordOptions {
             // machine and wants no correction" indistinguishable from "this
             // key is absent", and the daemon's own decode falls back to
             // `audio::DEFAULT_SYNC_OFFSET` for an absent key. So
-            // `audio-offset = 0.0` in `capture.toml` silently kept the 0.13 s
+            // `audio-offset = 0.0` in `config.toml` silently kept the 0.13 s
             // default and the knob could not be turned off at all. Unlike
             // `geometry`/`window-id`, whose absence genuinely *is* the
             // decision, zero here is a value.
@@ -1244,7 +1245,7 @@ mod tests {
         assert_eq!(options.audio, Some(AudioSource::Both));
     }
 
-    /// **Stage 13.** `capture.toml`'s `audio` is what a bare `record start`
+    /// **Stage 13.** `config.toml`'s `audio` is what a bare `record start`
     /// means — the same relationship `--preset` has to `video-preset`.
     #[test]
     fn record_start_takes_its_audio_from_the_config_when_no_flag_is_given() {
