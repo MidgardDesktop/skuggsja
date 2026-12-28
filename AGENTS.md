@@ -796,7 +796,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 - **Recording state lives in the daemon** and survives window closes; the
   PipeWire thread never blocks on the encoder (bounded channel, drop + log).
   **Real as of Stage 10 for everything up to the encoder**
-  (`capture/screencast.rs`), with three rules Stage 11+ must not rediscover:
+  (`capture/screencast.rs`), with four rules later work must not rediscover:
   - **The pw main loop is a plain OS thread and everything PipeWire stays
     inside it.** `MainLoopRc`/`ContextRc`/`CoreRc`/`StreamBox` are all `Rc`
     and therefore not `Send`. Two channels cross the boundary outward
@@ -815,6 +815,18 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     session the compositor already closed** (CAPTURE-RESEARCH D8) —
     `CastSession::closed()` is a non-blocking poll of the retained
     `Session.Closed` signal stream, and `close()` consults it first.
+  - **A recording ends with its source** (issue #37). The compositor closing
+    the cast is a clean finish, noticed twice over: the supervisor in `dbus.rs`
+    waits on `CastSession::wait_closed()` and sets the stop flag, and the pw
+    thread quits when the cast's node leaves PipeWire's registry. A stream that
+    goes `Unconnected` (PipeWire died) ends it as a failure; `Paused` never
+    ends it, because every change of format passes through it. Keep
+    `DONT_RECONNECT` on the stream: without it the session manager links an
+    orphaned stream to another video source, whose frames then land in the
+    file. `capture/screencast/fakes.rs` has the private PipeWire and the fake
+    compositor that test this; those tests skip where `pipewire`,
+    `wireplumber` or `dbus-daemon` is not installed (CI has only the
+    libraries).
   - **Subscribe before `Start`.** `PipeWireStreamAdded` fires ~immediately
     after `Start`; subscribing afterwards loses the race. `Session.Closed`
     is subscribed even earlier, because a bad `RecordWindow` id is accepted

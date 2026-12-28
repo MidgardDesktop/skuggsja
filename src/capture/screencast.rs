@@ -130,10 +130,18 @@
 //! `Session.Stop` on a closed session** (D8) — [`CastSession::close`]
 //! checks first.
 //!
+//! Two things notice it, and either alone ends a recording. The daemon waits
+//! on [`CastSession::wait_closed`], and the pw thread watches PipeWire's
+//! registry for the cast's node being removed, then quits its loop and sends
+//! [`CastControl::Ended`] with no error, because this is a clean finish. The
+//! stream also connects with `DONT_RECONNECT`: without it the session manager
+//! is free to link an orphaned stream to a *different* video source.
+//!
 //! **Stream error:** the pw thread reports [`CastControl::Error`], then
 //! quits its own loop and sends [`CastControl::Ended`]. The owner still
 //! calls `stop()` (idempotent — the thread is already exiting) and then
-//! `close()`.
+//! `close()`. A lost PipeWire connection counts as one: it shows up as the
+//! stream going `Unconnected`, not as `StreamState::Error`.
 //!
 //! # `CastsChanged` awareness
 //!
@@ -157,9 +165,11 @@
 //! thread; the exact variants it wants are `niri_ipc::Event::CastsChanged {
 //! casts }` and `niri_ipc::Event::CastStopped { stream_id }`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::os::fd::RawFd;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -652,6 +662,18 @@ impl CastSession {
         self.closed
     }
 
+    /// Wait until the compositor closes this session.
+    ///
+    /// Safe to drop half-way, so it can lose a `select!`: a signal that was
+    /// not taken yet stays queued for [`Self::closed`]. The signal stream
+    /// ending (the bus is gone) counts as closed, as it does there.
+    pub async fn wait_closed(&mut self) {
+        if !self.closed {
+            let _ = self.closed_signals.next().await;
+            self.closed = true;
+        }
+    }
+
     /// `Session.Stop`, unless the compositor already closed it.
     ///
     /// Consumes `self`: a stopped session has no valid operations left, and
@@ -899,6 +921,12 @@ impl PipeWireStream {
     /// the damage-driven reality of §2.3 gotcha 4 ("one frame in six
     /// seconds") from turning into a blocking constructor.
     pub fn connect(node_id: u32) -> Result<Self, CastError> {
+        Self::connect_to(node_id, None)
+    }
+
+    /// [`Self::connect`] on a named PipeWire instance, which is how the tests
+    /// reach a private one. `None` is the user's own.
+    fn connect_to(node_id: u32, remote: Option<String>) -> Result<Self, CastError> {
         let (control_tx, control) = std::sync::mpsc::channel::<CastControl>();
         let (frames_tx, frames) = std::sync::mpsc::sync_channel::<VideoFrame>(FRAME_QUEUE_CAPACITY);
         let (stop, stop_rx) = pipewire::channel::channel::<LoopCommand>();
@@ -908,7 +936,7 @@ impl PipeWireStream {
             .name("saola-pipewire".to_string())
             .spawn({
                 let dropped = Arc::clone(&dropped);
-                move || stream_thread(node_id, control_tx, frames_tx, dropped, stop_rx)
+                move || stream_thread(node_id, remote, control_tx, frames_tx, dropped, stop_rx)
             })
             .map_err(|err| CastError::Thread(err.to_string()))?;
 
@@ -993,10 +1021,26 @@ impl StreamState {
     }
 }
 
+/// Why a stream in this state can deliver nothing more, or `None` if it still
+/// can.
+///
+/// `Paused` is **not** an end: a stream passes through it on every change of
+/// format. `Unconnected` is, because a dead PipeWire daemon leaves the stream
+/// there without ever reporting an error.
+fn stream_failure(state: &pipewire::stream::StreamState) -> Option<String> {
+    use pipewire::stream::StreamState as State;
+    match state {
+        State::Error(message) => Some(format!("the PipeWire stream failed: {message}")),
+        State::Unconnected => Some("the connection to PipeWire was lost".to_string()),
+        State::Connecting | State::Paused | State::Streaming => None,
+    }
+}
+
 /// The thread body. Every PipeWire object is created, used and destroyed
 /// here; none of them is `Send` and none of them escapes.
 fn stream_thread(
     node_id: u32,
+    remote: Option<String>,
     control: std::sync::mpsc::Sender<CastControl>,
     frames: SyncSender<VideoFrame>,
     dropped: Arc<AtomicU64>,
@@ -1033,7 +1077,12 @@ fn stream_thread(
         }
     };
 
-    let core = match context.connect_rc(None) {
+    let remote = remote.map(|name| {
+        pipewire::properties::properties! {
+            *pipewire::keys::REMOTE_NAME => name,
+        }
+    });
+    let core = match context.connect_rc(remote) {
         Ok(core) => core,
         Err(err) => {
             let _ = control.send(CastControl::Error(format!(
@@ -1070,10 +1119,48 @@ fn stream_thread(
     // main loop from another thread. `quit()` from outside would be a race
     // on a non-`Sync` object; this instead wakes the loop through a pipe fd
     // it is already polling, so the callback runs *on* the loop's thread.
+    //
+    // `ending` marks an end that is not a failure (a stop, or the cast going
+    // away), so the state changes that follow it are not reported as one. A
+    // plain `Cell` will do: everything that touches it runs on this thread.
+    let ending = Rc::new(Cell::new(false));
     let _stop_receiver = stop_rx.attach(main_loop.loop_(), {
         let main_loop = main_loop.clone();
-        move |_| main_loop.quit()
+        let ending = Rc::clone(&ending);
+        move |_| {
+            ending.set(true);
+            main_loop.quit();
+        }
     });
+
+    // The cast's node leaving the registry *is* the cast ending. Watched here
+    // rather than inferred from the stream, which only goes to `Paused`. PipeWire
+    // tells every client about the removal before the session manager can react
+    // to it, so this always beats the "target not found" error that
+    // `DONT_RECONNECT` leads to.
+    let registry = match core.get_registry_rc() {
+        Ok(registry) => registry,
+        Err(err) => {
+            let _ = control.send(CastControl::Error(format!(
+                "could not watch the PipeWire registry: {err}"
+            )));
+            finish(&control);
+            return;
+        }
+    };
+    let _registry_listener = registry
+        .add_listener_local()
+        .global_remove({
+            let main_loop = main_loop.clone();
+            let ending = Rc::clone(&ending);
+            move |id| {
+                if id == node_id {
+                    ending.set(true);
+                    main_loop.quit();
+                }
+            }
+        })
+        .register();
 
     let state = StreamState {
         control: control.clone(),
@@ -1091,8 +1178,11 @@ fn stream_thread(
             let main_loop = main_loop.clone();
             move |_stream, state, old, new| {
                 eprintln!("skuggsja: screencast: pipewire stream {old:?} -> {new:?}");
-                if let pipewire::stream::StreamState::Error(message) = &new {
-                    state.fail(format!("the PipeWire stream failed: {message}"));
+                if ending.get() {
+                    return;
+                }
+                if let Some(why) = stream_failure(&new) {
+                    state.fail(why);
                     main_loop.quit();
                 }
             }
@@ -1154,6 +1244,8 @@ fn stream_thread(
         pipewire::spa::utils::Direction::Input,
         Some(node_id),
         pipewire::stream::StreamFlags::AUTOCONNECT
+            // Never record anything but the node the user chose.
+            | pipewire::stream::StreamFlags::DONT_RECONNECT
             | pipewire::stream::StreamFlags::MAP_BUFFERS
             | pipewire::stream::StreamFlags::RT_PROCESS,
         &mut params,
@@ -1165,8 +1257,8 @@ fn stream_thread(
         return;
     }
 
-    // Blocks here until `LoopCommand::Stop` arrives or a stream error quits
-    // the loop from `state_changed`.
+    // Blocks here until `LoopCommand::Stop` arrives, the cast's node goes
+    // away, or a stream failure quits the loop from `state_changed`.
     main_loop.run();
 
     if let Err(err) = stream.disconnect() {
@@ -2028,6 +2120,11 @@ fn observe(stream: &PipeWireStream, duration: Duration) -> DryRunReport {
 }
 
 #[cfg(test)]
+pub(crate) mod fakes;
+#[cfg(test)]
+mod pipewire_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2183,6 +2280,24 @@ mod tests {
     }
 
     // -- cursor mode -----------------------------------------------------
+
+    #[test]
+    fn only_a_failed_or_lost_stream_counts_as_a_failure() {
+        use pipewire::stream::StreamState as State;
+
+        // A normal change of format goes through `Paused`.
+        for state in [State::Connecting, State::Paused, State::Streaming] {
+            assert_eq!(stream_failure(&state), None, "{state:?}");
+        }
+        assert_eq!(
+            stream_failure(&State::Unconnected).as_deref(),
+            Some("the connection to PipeWire was lost")
+        );
+        assert_eq!(
+            stream_failure(&State::Error("no more input formats".to_string())).as_deref(),
+            Some("the PipeWire stream failed: no more input formats")
+        );
+    }
 
     #[test]
     fn cursor_mode_uses_the_mutter_enum_not_the_portal_bitmask() {
