@@ -50,23 +50,24 @@
 //! screenshot" is the question a size readout is asked. (On a scale-1 output
 //! the two are identical, so this only shows up on fractional scale.)
 //!
-//! # saola-theme tokens this surface uses
+//! # libmidgard tokens this surface uses
 //!
 //! Same posture as `modules::flash`/`modules::toast` (AGENTS.md Design
 //! language): derive from tokens that exist, spell the derivation out, and
 //! name a genuine gap rather than quietly hardcoding.
 //!
-//! **Present, used verbatim** (all verified in `saola-tokens/src/`):
+//! **Present, used verbatim** (from `Chrome::Shell`'s ground and the theme's geometry):
 //! `scrim.capture` (the 62% ink dimming outside the selection, §2),
-//! `radii.selection` (6 px, §4), `palette.accent` (the dashed edge and the
-//! handles), `sizes.window_border` (2 px — the style guide's own "window
+//! `radius.selection` (6 px, §4), `interaction.active` (the dashed edge and the
+//! handles), `stroke.window_border` (2 px — the style guide's own "window
 //! decoration is a 2px border and nothing else", reused here as the
 //! selection edge's stroke width: it is the system's one *thin decorative
 //! line* thickness), `container::popover` (the floating toolbar's opaque-ink
 //! 30 px card with the popover shadow — §6's popover is exactly the
 //! "floating panel of controls" this needs), `container::bar_pill` (the
 //! readout's solid ink pill), `button::rest` (§6's at-rest ivory pill,
-//! including its `Status::Disabled` arm — see [`toolbar`]).
+//! including its `Status::Disabled` arm — see [`toolbar`]),
+//! `sizes.shell_edge_gap` (the toolbar's distance from the screen edge).
 //!
 //! **Three former gaps, upstreamed and adopted at v0.15.0 (2026-09-06)**:
 //! `sizes.handle_radius` (the drag handle dot's radius — was the local
@@ -81,7 +82,7 @@
 //! tokens**: [`HANDLE_HIT_RADIUS_RATIO`], [`EDGE_SNAP_DISTANCE`] and
 //! [`MIN_SELECTION`] describe how the *pointer* behaves, not how anything
 //! looks. A design system has no opinion on how close to an edge a drag
-//! should snap; putting them in `saola-theme` would be miscategorising
+//! should snap; putting them in `libmidgard` would be miscategorising
 //! behaviour as style. [`Overlay::hit_radius`] is derived from
 //! `sizes.handle_radius` at construction time (see that field's doc
 //! comment) precisely so this ratio can't silently drift out of sync with
@@ -91,7 +92,8 @@ use std::fmt;
 
 use iced::widget::{button, canvas, container, image, mouse_area, row, text, Stack};
 use iced::{keyboard, mouse, Element, Length, Padding, Point, Rectangle, Size};
-use saola_theme::{Chrome, ColorExt, Surface, Theme};
+use midgard::theme::TypeRole;
+use midgard::{Chrome, ColorExt, Theme};
 
 use crate::capture::{LogicalRect, OutputInfo, WindowRef};
 
@@ -864,10 +866,10 @@ impl Overlay {
         let painter = canvas(SelectionPainter {
             selection: self.selection,
             bounds: self.bounds,
-            scrim: theme.scrim.capture.into_iced(),
-            accent: theme.palette.accent.into_iced(),
-            radius: theme.radii.selection,
-            edge_width: theme.sizes.window_border,
+            scrim: theme.ground(Chrome::Shell).scrim.capture.into_iced(),
+            accent: theme.ground(Chrome::Shell).interaction.active.into_iced(),
+            radius: theme.geometry.radius.selection,
+            edge_width: theme.geometry.stroke.window_border,
             handle_radius: theme.sizes.handle_radius,
             hit_radius: self.hit_radius,
             dash_segments: [
@@ -905,15 +907,15 @@ impl Overlay {
 
         let pill = container(
             text(format!("{width} × {height}"))
-                .font(saola_theme::convert::ui_font(theme))
-                .size(theme.typography.size.body)
-                .color(theme.on_ink.primary.into_iced()),
+                .font(midgard::convert::ui_font(theme))
+                .size(theme.typography.role(TypeRole::BodyStrong).size)
+                .color(theme.ground(Chrome::Shell).text.primary.into_iced()),
         )
         .width(Length::Fixed(readout_width))
         .height(Length::Fixed(height_px))
         .align_x(iced::Center)
         .align_y(iced::Center)
-        .style(saola_theme::style::container::bar_pill(theme));
+        .style(midgard::style::container::bar_pill(theme, Chrome::Shell));
 
         let above = rect.y - gap - height_px;
         let top = if above >= self.bounds.y {
@@ -993,7 +995,7 @@ fn toolbar(
 
     let bar = container(row![capture, cancel, fullscreen, window].spacing(theme.sizes.island_gap))
         .padding(theme.sizes.island_gap)
-        .style(saola_theme::style::container::popover(theme));
+        .style(midgard::style::container::popover(theme, Chrome::Shell));
 
     // Swallow presses on the bar itself — see `Message::ToolbarPressed`.
     let bar = mouse_area(bar)
@@ -1008,7 +1010,7 @@ fn toolbar(
         .padding(Padding {
             top: 0.0,
             right: 0.0,
-            bottom: theme.sizes.panel_margin_islands,
+            bottom: theme.sizes.shell_edge_gap,
             left: 0.0,
         })
         .into()
@@ -1028,8 +1030,8 @@ fn pill_button(
 ) -> Element<'static, Message> {
     let content = container(
         text(label)
-            .font(saola_theme::convert::ui_font(theme))
-            .size(theme.typography.size.body),
+            .font(midgard::convert::ui_font(theme))
+            .size(theme.typography.role(TypeRole::BodyStrong).size),
     )
     .align_y(iced::Center)
     .height(Length::Fill);
@@ -1043,16 +1045,9 @@ fn pill_button(
             left: theme.sizes.popover_padding,
         })
         // `Chrome::Shell`: the overlay's floating toolbar is layer-shell
-        // chrome, not a control inside an app window — `Chrome::Window`
-        // would recede this button into the translucent `on_ink` fill
-        // ladder instead of the full-opacity ivory pill the style guide's
-        // toolbar wants (mirrors saola-panel's own `modules::clock`
-        // reasoning for the same choice on `Surface::Ink`).
-        .style(saola_theme::style::button::rest(
-            theme,
-            Surface::Ink,
-            Chrome::Shell,
-        ));
+        // chrome on a dark ground, where a control at rest is a full ivory
+        // pill, not a control inside an app window.
+        .style(midgard::style::button::rest(theme, Chrome::Shell));
 
     if let Some(message) = message {
         widget = widget.on_press(message);
@@ -1108,14 +1103,13 @@ pub fn message_from_event(event: &iced::Event, captured: bool) -> Option<Message
 
 /// The scrim, the dashed selection edge and the eight handles, drawn on a
 /// `canvas` because none of the three is expressible as a widget:
-/// `scrims.capture` has to be painted as four bands *around* an
+/// `scrim.capture` has to be painted as four bands *around* an
 /// arbitrary rectangle (a container can't have a hole), the edge is dashed
 /// (no iced border style is), and the handles sit half outside the
 /// rectangle they belong to.
 ///
 /// Every field is a plain `Copy` value rather than a `&Theme`, so the
-/// program is `'static` and `view` can return `Element<'static, _>` — the
-/// same shape `modules::toast::ink_card_style` uses.
+/// program is `'static` and `view` can return `Element<'static, _>`.
 struct SelectionPainter {
     selection: Option<Rect>,
     bounds: Rect,
@@ -1266,7 +1260,7 @@ mod tests {
     }
 
     fn theme() -> Theme {
-        Theme::saola()
+        crate::modules::classic_theme()
     }
 
     fn overlay() -> Overlay {

@@ -29,7 +29,7 @@ conflicts=('saola-capture')
 provides=("saola-capture=$pkgver")
 # niri-ipc is GPL-3.0-or-later; the binary is a combined work.
 depends=('ffmpeg' 'gcc-libs' 'glibc' 'libxkbcommon' 'libpipewire' 'systemd-libs' 'wayland' 'vulkan-icd-loader')
-# git: the saola-theme dependency is a git dependency (pinned to a release
+# git: the libmidgard dependency is a git dependency (pinned to a release
 # tag in Cargo.toml), so `cargo fetch` needs git available.
 # clang: libpipewire-sys uses bindgen at build time.
 makedepends=('cargo' 'git' 'clang')

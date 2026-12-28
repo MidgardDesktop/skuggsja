@@ -35,21 +35,12 @@
 //! curve is testable in microseconds instead of by sleeping. `main.rs` is
 //! the one place that reads the real clock — once when a `CaptureTaken`
 //! event triggers the flash, and again on every [`Message::Tick`].
-//!
-//! # The saola-theme gap this hit, upstreamed at v0.15.0 (2026-09-06)
-//!
-//! `saola-theme` v0.5.0's `Motion` token group had no dedicated "flash"/
-//! "shutter" duration (`hover`, `popover`, `wake`, `toast_*`, `breathe` —
-//! no plain fade), so [`fade`] used to reuse `motion.hover` (140 ms) as the
-//! closest existing family for a bare colour/opacity transition. v0.15.0
-//! adds `motion.flash` (150 ms — the style guide's own "~150 ms", not
-//! `hover`'s borrowed 140), and [`fade`] reads that directly now.
 
 use std::time::{Duration, Instant};
 
 use iced::widget::{container, Space};
 use iced::{Element, Length, Subscription};
-use saola_theme::{ColorExt, Theme};
+use midgard::{Chrome, ColorExt, Theme};
 
 /// How often the fade re-renders while active. 16 ms is close to one frame
 /// at 60 Hz — smooth enough for a ~150 ms fade without a real
@@ -58,10 +49,9 @@ use saola_theme::{ColorExt, Theme};
 /// modules already use for exactly this kind of short, gated animation).
 const TICK: Duration = Duration::from_millis(16);
 
-/// The fade's duration, sourced from the theme — `motion.flash` as of
-/// saola-theme v0.15.0 (was `motion.hover`; see this module's doc comment).
+/// The fade's duration, sourced from the theme.
 pub fn fade(theme: &Theme) -> Duration {
-    Duration::from_millis(theme.motion.flash.into())
+    Duration::from_millis(theme.motion.flash.duration.into())
 }
 
 /// One flash's fade state. `None` (idle) means no surface should be
@@ -137,7 +127,7 @@ impl Flash {
     /// braces.
     pub fn view(&self, theme: &Theme, now: Instant, fade: Duration) -> Element<'static, Message> {
         let opacity = self.opacity(now, fade);
-        let mut ivory = theme.palette.paper.into_iced();
+        let mut ivory = theme.ground(Chrome::Shell).control.rest.into_iced();
         ivory.a = opacity;
         container(Space::new())
             .width(Length::Fill)
@@ -251,10 +241,10 @@ mod tests {
 
     #[test]
     fn fade_reads_the_flash_token() {
-        let theme = Theme::saola();
+        let theme = crate::modules::classic_theme();
         assert_eq!(
             fade(&theme),
-            Duration::from_millis(theme.motion.flash.into())
+            Duration::from_millis(theme.motion.flash.duration.into())
         );
     }
 }

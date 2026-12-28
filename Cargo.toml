@@ -25,15 +25,15 @@ iced = { version = "0.14", features = ["tokio", "svg", "image", "advanced", "can
 # panel (`iced_layershell = "0.19"`, resolves to 0.19.1). Owns every daemon-side surface
 # (selection overlay, flash, toast stack, optional recording chip) per Architecture.
 iced_layershell = "0.19"
-# `tag` and `version` must move together (cargo errors if they disagree — the same
-# footgun-guard the panel's Cargo.toml documents). Pinned to `saola-theme-v0.15.0`
-# (verified live 2026-09-06: `git ls-remote --tags` shows the tag, and
-# `crates/saola-theme/Cargo.toml` inside it reports `version = "0.15.0"`, matching
-# below). This bump is what upstreamed every local gap this crate had been carrying
-# since Stage 6/7/the 2026-08-09 UI-polish pass — see AGENTS.md's Design language
-# section for which literal became which token. Never `branch = "main"` — see
-# CLAUDE.md Design language.
-saola-theme = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "saola-theme-v0.15.0", version = "0.15.0" }
+# The Midgard design system: theme, tokens and iced styles. The package is
+# `libmidgard`, its import name is `midgard`. `tag` and `version` must move together
+# (cargo errors if they disagree). Pinned to `libmidgard-v2.6.0`; it was called
+# `saola-theme` up to 0.x. Its `live` feature (following theme changes while running)
+# is off: both processes draw the fixed Classic theme, see `modules::classic_theme`.
+# The iced features above cover what it asks for: `svg`, `canvas` and `advanced` by
+# name, and `image` includes its `image-without-codecs`. Never `branch = "main"`; see
+# AGENTS.md, Design language.
+libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
 # D-Bus. `default-features = false` drops zbus's default `async-io` runtime; `tokio`
 # makes it share the one runtime this crate ever spins up — iced's `tokio` feature
 # builds it for the daemon/window processes (same teaching note as the panel's
@@ -90,8 +90,8 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 #   unchanged. Its default features do pull in `serde` internally (that's how `Table`
 #   gets its own `Deserialize` impl) — that's `toml`'s implementation detail, not this
 #   crate deriving anything. **Picked specifically at the `0.9` line, not the newer
-#   `1.x` line** (`cargo add toml` alone resolves 1.1.4, verified live): `saola-theme`'s
-#   own `saola-tokens` crate already depends on `toml = "0.9"` (verified in its
+#   `1.x` line** (`cargo add toml` alone resolves 1.1.4, verified live): `libmidgard`'s
+#   own `midgard-theme` crate already depends on `toml = "0.9"` (verified in its
 #   `Cargo.toml`, resolves 0.9.12) to parse its own token files, and that dependency is
 #   already compiled into this binary's tree regardless of what this crate does. Matching
 #   the same `0.9` line lets Cargo unify to the *exact same already-resolved* `toml`
@@ -108,7 +108,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 #   already pulled in transitively as a *build-time-only* proc-macro dependency
 #   (`zbus_macros` → `proc-macro-crate` → `toml_edit`), not a runtime one; adding it as a
 #   second, unrelated runtime dependency use would be less justified than reusing the
-#   `toml` line `saola-theme` already establishes as a real (non-proc-macro) runtime dep.
+#   `toml` line `libmidgard` already establishes as a real (non-proc-macro) runtime dep.
 # - `basic-toml` — inspected its source directly: it only exposes `from_str<T:
 #   Deserialize>`/`to_string<T: Serialize>`, no generic `Value`/`Table` type at all.
 #   Using it would force deriving `serde::Deserialize` on `CaptureConfig`, which is
@@ -377,7 +377,7 @@ tokio = { version = "1", default-features = false, features = [
 # edge to one that was already being compiled and linked. `swash` is what
 # provides the actual glyph rasterizer (`SwashCache::with_pixels`, used
 # directly by `modules::editor::raster_text`); `fontconfig` is what lets
-# `FontSystem::new()` discover `saola-theme`'s IBM Plex Sans (and fall back
+# `FontSystem::new()` discover `libmidgard`'s IBM Plex Sans (and fall back
 # to whatever sans-serif *is* installed if it isn't — no crash either way,
 # per the no-panic rule) without this crate hand-rolling font discovery.
 #

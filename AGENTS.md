@@ -15,6 +15,14 @@ window, history library, annotation editor), and **CLI verbs** (`shot`,
 architecture, dependencies, or conventions updates this file in the same
 stage and says so in its handoff. A stale AGENTS.md is a bug.
 
+> **2026-12-28, issue #14**: the design system is now the `libmidgard` crate
+> (import name `midgard`), pinned to the tag `libmidgard-v2.6.0`, in place of
+> `saola-theme` 0.15.0. Both processes draw its fixed Classic theme in light
+> mode, from `modules::classic_theme()`. Never build one with
+> `Theme::default()`: that is Index, a different look. The library's Classic
+> has a darker terracotta (`#A85A28`, was `#C67139`) and draws no outline
+> around a window. The stage records below keep the old names.
+>
 > **2026-12-25, issue #3**: the app is now `skuggsja`, with
 > `midgard-capture` as an alias (a symlink in the package).
 > `SAOLA_CAPTURE_FFMPEG_LOGLEVEL` is now `MIDGARD_CAPTURE_FFMPEG_LOGLEVEL`.
@@ -900,7 +908,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     (`.style(Daemon::style)` in `run_daemon`, returning
     `iced::theme::Style { background_color: Color::TRANSPARENT, .. }`,
     copied from `saola-panel::main::Panel::style`). Without it, iced clears
-    every surface to `to_iced_theme`'s `background` (`palette.ink`) before
+    every surface to `to_iced_theme`'s `background` (the ground's `surface.base`) before
     drawing anything, so a surface that doesn't cover 100% of its own area
     with an explicit style shows opaque ink through the gaps — invisible on
     a surface that's mapped-and-torn-down within a couple hundred
@@ -1149,20 +1157,22 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 
 ## Conventions
 
-- **`Chrome::Shell` vs `Chrome::Window`** (saola-theme v0.15.0's new
-  `button::rest`/`segmented::segment` parameter): `Chrome::Shell` for every
-  layer-shell surface in this crate (`modules::overlay`'s floating
-  toolbar — the daemon's own chrome, same as saola-panel's bar/popovers);
-  `Chrome::Window` for every control inside the separate-process app window
-  (`modules::app`, `modules::editor`, `modules::history` — all
-  `Surface::Paper`). The two chromes render identically on `Surface::Paper`
-  today (a rest control there is already a translucent ink fill, so there's
-  nothing louder to step back from), which is why this bump was a pure
-  no-op visually on the app window; on `Surface::Ink`, `Chrome::Window`
-  recedes a rest control into the translucent `on_ink` fill ladder instead
-  of the shell's full-opacity ivory pill, so it is the correct choice if an
-  ink app-window mode ever ships. Pick the variant by *where the surface
-  lives*, not by which `Surface` it's drawn on.
+- **`Chrome::Shell` vs `Chrome::Window`**: every `midgard::style` helper
+  takes one of the two, and `theme.ground(chrome)` holds its colors.
+  `Chrome::Shell` for every layer-shell surface (overlay, flash, toast,
+  countdown) and the tray icon; `Chrome::Window` for everything in the
+  separate-process app window (`modules::app`, `modules::editor`,
+  `modules::history`). In Classic light the shell's ground is ink and the
+  window's is ivory, so the wrong one is visible at once. Pick it by *where
+  the surface lives*, never by the color you want.
+- **Where a value lives in the theme**: colors in `theme.ground(chrome)`
+  (`surface`, `text`, `fill`, `control`, `interaction`, `scrim`), corner radii
+  and stroke widths in `theme.geometry`, text sizes in
+  `theme.typography.role(TypeRole::…).size`, layout sizes in `theme.sizes`,
+  durations in `theme.motion.<name>.duration`. What no theme can change (the
+  toast's rest time and stack limit) is in `midgard::theme::BEHAVIOUR`. A
+  shell surface's distance from the screen edge is `sizes.shell_edge_gap`;
+  `sizes.panel_margin_islands` is the panel's own margin and a different value.
 - **No-panic rule**: no `panic!`/`unwrap`/`expect`/indexing on runtime
   paths. A dead daemon means `Print` silently does nothing — silent absence
   is the worst failure mode. Absent services (no daemon, no tray host, no
@@ -1304,7 +1314,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     MIT/Apache-2.0. This is the same posture `saola-panel` already accepts
     with the same dependency — not a new decision, flagged for awareness.
 - **Config**: `~/.config/saola/capture.toml`, `toml = "0.9"` (same major line
-  `saola-theme`'s own `saola-tokens` crate already pulls in — unifies to one
+  `libmidgard`'s own `midgard-theme` crate already pulls in — unifies to one
   resolved `toml` version instead of two), hand-walked over `toml::Table`
   (no `serde::Deserialize` on `CaptureConfig` itself) for per-knob warnings;
   bad knob → warn + that knob's default; bad file → warn + all defaults,
@@ -1533,7 +1543,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     Option<Point>`. A `canvas::Program` never needs that workaround — see
     `modules::editor::EditorCanvas::update`.
   - **Two style helpers built the same way
-    (`saola_theme::style::button::rest`/`active`, both `-> impl Fn(&iced::
+    (`midgard::style::button::rest`/`active`, both `-> impl Fn(&iced::
     Theme, Status) -> Style`) are two different opaque types**, even though
     they satisfy the same bound — `if primary { active(..) } else { rest(..)
     }` fails to typecheck (`expected active::{opaque#0}, found

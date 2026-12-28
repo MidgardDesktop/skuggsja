@@ -24,7 +24,7 @@
 //!
 //! **Stage 8 made `--window` real**, and **Stage 9 made `window` and
 //! `OpenWindow` real**: `run_window` now boots `modules::app`'s plain
-//! `iced::application` (a `Surface::Paper` toplevel, D-Bus client of the
+//! `iced::application` (a `Chrome::Window` toplevel, D-Bus client of the
 //! daemon — see that module's doc comment for the hide-until-reply model
 //! and the `window edit <path>` stub editor), and `dbus.rs`'s `OpenWindow`
 //! spawns it detached instead of answering with a stub error.
@@ -81,7 +81,7 @@ use iced_layershell::reexport::{
 };
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
-use saola_theme::Theme;
+use midgard::{Chrome, Theme};
 
 use cli::{Cli, Command};
 use config::CaptureConfig;
@@ -491,18 +491,11 @@ fn run_window(action: Option<&cli::WindowAction>) -> ExitCode {
 // ---------------------------------------------------------------------
 
 fn run_daemon() -> ExitCode {
-    // The one `Theme` this process ever builds — read here, before the
-    // `daemon(..)` builder call, purely so `default_font` (below) can be
-    // computed from it. `Daemon::boot` builds its own clone independently
-    // (`Theme::saola()`, via `#[derive(Default)]` — `saola_theme::Theme`'s
-    // own `Default` equals `saola()`, so the struct-level derive already
-    // does the right thing without a boot-closure argument like the
-    // panel's `Panel::new` needs); this crate has no config knob that
-    // overrides palette colors the way `panel.kdl`'s `colors { }` does, so
-    // there is nothing to thread between the two beyond staying in sync by
-    // construction.
-    let theme = Theme::saola();
-    let default_font = saola_theme::convert::ui_font(&theme);
+    // Built here only so `default_font` (below) can be computed from it
+    // before the `daemon(..)` builder call; `Daemon::boot` builds its own
+    // from the same function, so the two cannot differ.
+    let theme = modules::classic_theme();
+    let default_font = midgard::convert::ui_font(&theme);
 
     // `"saola-capture"` is the app-wide layer-shell namespace, not the
     // program's name. The Midgard naming rule has not settled namespaces yet,
@@ -566,8 +559,8 @@ fn run_daemon() -> ExitCode {
 /// walked for both surfaces this stage adds. Ten items, in order:
 ///
 /// **The flash** (`modules::flash`):
-/// 1. Ink or ivory? Neither, exactly — it *is* `palette.paper` (ivory) at a
-///    fading opacity, which is the point: a camera flash reads as a wash of
+/// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's `control.rest`
+///    (ivory) at a fading opacity, which is the point: a camera flash reads as a wash of
 ///    light, not a shell-chrome surface.
 /// 2. Terracotta element? None, and correctly so — the flash has zero
 ///    interactive elements to accent.
@@ -584,24 +577,23 @@ fn run_daemon() -> ExitCode {
 ///    spec-directed addition to the animation set for *this app only*,
 ///    not a violation to silently wave through.
 /// 9. N/A — not a popover.
-/// 10. Added a colour? No — `palette.paper` only, one of the three.
+/// 10. Added a colour? No — ivory only, one of the three.
 ///
 /// **The toast** (`modules::toast`):
-/// 1. Ink — §6 verbatim (`ink_card_style`; see that function's doc comment
-///    for the `saola_theme::style::container::card` gap this uncovered).
+/// 1. Ink — §6 verbatim (`midgard::style::container::notification_card`).
 /// 2. Terracotta element — the life rule, and it *is* the live one (a
 ///    real-time countdown), matching the checklist's "is it the live one"
 ///    test exactly.
 /// 3. N/A as stated — there's no button chrome on a toast card, the whole
 ///    card is the click target (`mouse_area`), ink fill with ivory text
 ///    per §6's own spec rather than the general at-rest-ivory control rule.
-/// 4. Title `typography.size.body` (13.5, Sans 500) ≥ 13px ✓; app name and
-///    body sit at `size.meta`/`size.secondary` (12/12.5, Sans 400), which
+/// 4. Title `TypeRole::BodyStrong` (13.5, Sans 500) ≥ 13px ✓; app name and
+///    body sit at `Meta`/`Secondary` (12/12.5, Sans 400), which
 ///    is §3's own Metadata/Secondary rows, not the panel-bar floor — the
 ///    13px hard minimum is scoped to "panel and bar text" and a
 ///    notification card is neither. No countable readout on the card, so
 ///    no tabular-numeral question arises.
-/// 5. `radii.card` (26px) ✓.
+/// 5. `geometry.radius.card` (26px) ✓.
 /// 6. Zero serif — Sans throughout, matching §3's own notification-card row.
 /// 7. **Deviation, deliberate**: no Lucide glyph. §6 specifies "36px icon
 ///    tile (ivory, ink glyph)" for a generic notification; this app's
@@ -622,7 +614,7 @@ fn run_daemon() -> ExitCode {
 /// **The region overlay** (`modules::overlay`, PLAN.md Stage 7, task 1),
 /// walked the same way:
 /// 1. Neither ink nor ivory as a *ground* — the ground is the frozen
-///    screenshot itself, dimmed by `scrim.capture` (§2's own "Capture
+///    screenshot itself, dimmed by the ground's `scrim.capture` (§2's own "Capture
 ///    overlay (outside selection)" row, the one scrim in the table written
 ///    for exactly this surface). Its chrome — toolbar, readout — is ink.
 /// 2. Exactly one terracotta element: **the selection**, meaning its dashed
@@ -631,13 +623,14 @@ fn run_daemon() -> ExitCode {
 ///    deliberately *not* terracotta despite being the primary action — see
 ///    `modules::overlay::toolbar`'s doc comment.
 /// 3. Every control at rest is ivory (`style::button::rest`, ink label).
-/// 4. Toolbar labels and the size readout are `typography.size.body` (13.5,
+/// 4. Toolbar labels and the size readout are `TypeRole::BodyStrong` (13.5,
 ///    Sans 500) ≥ 13px ✓, and the readout counts, so it takes tabular
 ///    numerals — IBM Plex's default figures, via `convert::ui_font`.
-/// 5. Corners: `radii.selection` (6px) on the selection rect — §4's own
+/// 5. Corners: `geometry.radius.selection` (6px) on the selection rect — §4's own
 ///    "Capture selection" row, and the deliberate exception to the ≥18px
 ///    rule, since a 6px radius is what that row specifies. The toolbar is
-///    `radii.popover` (30) and the readout `radii.pill`.
+///    `geometry.radius.popover` (30) and the readout
+///    `geometry.radius.control`.
 /// 6. Zero serif.
 /// 7. No icons at all: the toolbar is text pills (§6's pill button), so the
 ///    Lucide/stroke-2.75 question is vacuous. Recorded as a deliberate
@@ -701,13 +694,9 @@ enum SurfaceRole {
 #[derive(Debug, Default)]
 struct Daemon {
     windows: HashMap<window::Id, SurfaceRole>,
-    /// The Saola theme — every color/size the flash and toast surfaces
-    /// draw comes from here. `#[derive(Default)]` on this struct already
-    /// does the right thing (`saola_theme::Theme`'s own `Default` equals
-    /// `Theme::saola()`), so `Daemon::boot` doesn't need to construct it
-    /// by hand — see `run_daemon`'s comment on why the *other* `Theme`
-    /// this process builds (for `default_font`, before the daemon exists)
-    /// doesn't need to be threaded in here either.
+    /// The theme every daemon surface draws with. The derived `Default`
+    /// gives the library's own default here, Index, so [`Daemon::boot`] sets
+    /// it to [`modules::classic_theme`].
     theme: Theme,
     flash: modules::flash::Flash,
     toasts: modules::toast::ToastStack,
@@ -786,7 +775,10 @@ impl Daemon {
     /// (`flash_surface_settings`), so a surface that outlives every
     /// individual flash costs nothing between screenshots.
     fn boot() -> (Self, Task<Message>) {
-        let mut daemon = Self::default();
+        let mut daemon = Self {
+            theme: modules::classic_theme(),
+            ..Self::default()
+        };
         let (_id, task) = daemon.spawn_surface(SurfaceRole::Flash, flash_surface_settings());
         (daemon, task)
     }
@@ -817,8 +809,7 @@ impl Daemon {
             Message::CaptureTaken { path, thumbnail } => {
                 let now = Instant::now();
                 self.flash.trigger(now);
-                self.toasts
-                    .push(PathBuf::from(path), thumbnail.0, &self.theme, now);
+                self.toasts.push(PathBuf::from(path), thumbnail.0, now);
                 self.sync_toast_surface()
             }
             // A fade tick changes nothing in `self` — `Flash::view` reads
@@ -865,7 +856,7 @@ impl Daemon {
             // whole reason this is a surface and not just a log line.
             Message::RecordingFailed(message) => {
                 self.toasts
-                    .push_notice("Recording failed", message, &self.theme, Instant::now());
+                    .push_notice("Recording failed", message, Instant::now());
                 self.sync_toast_surface()
             }
             // Stage 12: the success half — `RecordingFailed`'s sibling.
@@ -874,7 +865,7 @@ impl Daemon {
             // the module doc comment above explains.
             Message::RecordingFinished(path) => {
                 self.toasts
-                    .push_recording(PathBuf::from(path), &self.theme, Instant::now());
+                    .push_recording(PathBuf::from(path), Instant::now());
                 self.sync_toast_surface()
             }
             // Stage 13: a recording that started, but not with the audio it
@@ -883,16 +874,14 @@ impl Daemon {
             // colour (CLAUDE.md's Design language, "three colors, never a
             // fourth") — so there is nothing else for a warning to look like.
             Message::Warning { title, body } => {
-                self.toasts
-                    .push_notice(title, body, &self.theme, Instant::now());
+                self.toasts.push_notice(title, body, Instant::now());
                 self.sync_toast_surface()
             }
             // Stage 16: `PickColor` resolved. The clipboard copy already
             // happened in `dbus.rs::CaptureService::pick_color`; this is
             // purely the swatch toast.
             Message::ColorPicked { hex, rgb } => {
-                self.toasts
-                    .push_swatch(hex, rgb, &self.theme, Instant::now());
+                self.toasts.push_swatch(hex, rgb, Instant::now());
                 self.sync_toast_surface()
             }
             // Stage 8's delayed-capture countdown pill.
@@ -1019,18 +1008,19 @@ impl Daemon {
         ])
     }
 
-    /// `saola_theme::to_iced_theme` for whichever surface `_id` is —
+    /// `midgard::to_iced_theme` for whichever surface `_id` is —
     /// there's only one `Theme` in this daemon (no per-surface palette),
-    /// so every Id gets the same answer. Wired via `.theme(Daemon::theme)`
+    /// and every daemon surface is `Chrome::Shell`, so every Id gets the
+    /// same answer. Wired via `.theme(Daemon::theme)`
     /// in `run_daemon`, mirroring `saola-panel::main::Panel::theme`.
     fn theme(&self, _id: window::Id) -> iced::Theme {
-        saola_theme::to_iced_theme(&self.theme)
+        midgard::to_iced_theme(&self.theme, Chrome::Shell)
     }
 
     /// The app-wide surface background — **must** be transparent, copied
     /// verbatim from `saola-panel::main::Panel::style`. Live-verified the
     /// hard way (nested niri, this stage): without this, iced clears every
-    /// surface to `to_iced_theme`'s `background` (`palette.ink`) before
+    /// surface to `to_iced_theme`'s `background` (ink, for the shell) before
     /// drawing anything, so the flash surface's own semi-transparent ivory
     /// container — correct in isolation — was being alpha-blended over an
     /// *opaque* ink base rather than true Wayland transparency. At rest
@@ -1794,4 +1784,17 @@ fn shutdown_signal_stream() -> impl Stream<Item = Message> {
 
         let _ = sender.send(Message::Shutdown(ShutdownReason::Signal)).await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_daemon_boots_with_the_classic_theme() {
+        let (daemon, _task) = Daemon::boot();
+        // The id first: a whole `Theme` is far too long to read in a failure.
+        assert_eq!(daemon.theme.id, "classic");
+        assert!(daemon.theme == modules::classic_theme());
+    }
 }
