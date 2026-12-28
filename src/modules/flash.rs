@@ -127,13 +127,13 @@ impl Flash {
     /// braces.
     pub fn view(&self, theme: &Theme, now: Instant, fade: Duration) -> Element<'static, Message> {
         let opacity = self.opacity(now, fade);
-        let mut ivory = theme.ground(Chrome::Shell).control.rest.into_iced();
-        ivory.a = opacity;
+        let mut wash = theme.ground(Chrome::Shell).control.rest.into_iced();
+        wash.a = opacity;
         container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(ivory)),
+                background: Some(iced::Background::Color(wash)),
                 ..container::Style::default()
             })
             .into()

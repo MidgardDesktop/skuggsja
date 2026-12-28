@@ -52,6 +52,18 @@ pub fn classic_theme() -> Theme {
     Theme::classic(Mode::Light)
 }
 
+/// The themes a change to how something is drawn is tested against: both
+/// built-in themes in both modes, so that nothing quietly assumes Classic.
+#[cfg(test)]
+pub(crate) fn every_theme() -> [(&'static str, Theme); 4] {
+    [
+        ("Classic light", Theme::classic(Mode::Light)),
+        ("Classic dark", Theme::classic(Mode::Dark)),
+        ("Index light", Theme::index(Mode::Light)),
+        ("Index dark", Theme::index(Mode::Dark)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
