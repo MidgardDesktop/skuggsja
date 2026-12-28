@@ -155,9 +155,7 @@ const MIN_STROKE_RADIUS: f32 = 0.5;
 /// A numbered-step badge's disc radius, image-space px. Not a
 /// `libmidgard` token — the same "a drawing tool's own parameter, not an
 /// interface control's size" posture as [`StrokeWidth::pixels`] and
-/// `modules::overlay`'s own `EDGE_SNAP_DISTANCE`/`MIN_SELECTION` (see
-/// AGENTS.md's design-language gaps section, which this stage extends
-/// rather than re-litigates).
+/// `modules::overlay`'s own `EDGE_SNAP_DISTANCE`/`MIN_SELECTION`.
 const STEP_BADGE_RADIUS: f32 = 14.0;
 
 /// The step badge's numeral size, as a multiple of [`STEP_BADGE_RADIUS`] —
