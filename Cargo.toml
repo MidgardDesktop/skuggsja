@@ -33,7 +33,7 @@ iced_layershell = "0.19"
 # since Stage 6/7/the 2026-08-09 UI-polish pass — see AGENTS.md's Design language
 # section for which literal became which token. Never `branch = "main"` — see
 # CLAUDE.md Design language.
-saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-theme-v0.15.0", version = "0.15.0" }
+saola-theme = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "saola-theme-v0.15.0", version = "0.15.0" }
 # D-Bus. `default-features = false` drops zbus's default `async-io` runtime; `tokio`
 # makes it share the one runtime this crate ever spins up — iced's `tokio` feature
 # builds it for the daemon/window processes (same teaching note as the panel's
