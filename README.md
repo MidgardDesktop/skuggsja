@@ -326,6 +326,18 @@ This command shows the edit tool for one image.
 skuggsja window edit ~/Pictures/Captures/Screenshot.webp
 ```
 
+### Hide private content
+
+In the edit tool, click "Pixelate" or "Blur" and drag a box over the content. When you release the button, a random pattern replaces that part of the image. Pixelate paints blocks in shades between two colors of the theme. Blur paints a soft version of the same kind of pattern. Neither tool uses the pixels under the box, so the pattern in the saved or copied image holds nothing of what was there.
+
+Know the limits:
+
+- The place and the size of the box still show, and so roughly how long the text was. Drag a larger box to hide that.
+- Only the pixels inside the box are replaced. Check that the box covers all of the content.
+- Lines and text that you added with the edit tool stay on top of the pattern. Delete them if they are private.
+- "Undo" brings the content back while the edit tool is open. The saved image does not hold it.
+- "Save As" with a new name does not change the image you opened. That file still shows the content.
+
 ### Run the daemon
 
 This starts the background service.
@@ -416,16 +428,16 @@ skuggsja shot --fullscreen
 
 1. Click the "Screenshot saved" notice before it fades.
 2. Click "Arrow" and drag on the image.
-3. Click "Blur" and drag a box over some small text.
+3. Click "Blur" and drag a box over some small text. Then click "Pixelate" and drag a box over some other text.
 4. In the path field at the bottom, change the `.webp` at the end to `-edited.png`. Then click "Save As".
 
-**You see:** the edit tool opens with the image. The arrow shows, and the text in the box cannot be read. After "Save As" the window shows "Saved:" and the new path.
+**You see:** the edit tool opens with the image. The arrow shows. A soft random pattern replaces the text in the first box, and a pattern of blocks replaces the text in the second. After "Save As" the window shows "Saved:" and the new path.
 
 ```sh
 xdg-open ~/Pictures/Captures
 ```
 
-**You see:** the folder has both files. Open them: the `-edited.png` file has the arrow and the blur, and the first file has neither.
+**You see:** the folder has both files. Open them: the `-edited.png` file has the arrow and both patterns, and the first file has none of them.
 
 ### 5. Color picker
 
