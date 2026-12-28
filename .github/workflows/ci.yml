@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # dev is the integration branch: each commit merged into it gets a status.
+    branches: [main, dev]
   pull_request:
 
 env:

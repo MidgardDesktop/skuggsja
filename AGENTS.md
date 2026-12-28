@@ -1741,6 +1741,21 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   `docs:`/`test:` are changelog-invisible. Never hand-edit versions or
   `CHANGELOG.md`.
 
+## Workflow
+
+Work runs from GitHub issues on the shared Midgard board. This repo's
+settings (branches, gate, what needs the maintainer) are in
+`docs/DISPATCH.md`.
+
+- Branch `task/<n>-<slug>` from `dev` and open the PR into `dev`, where it is
+  squash-merged. Nothing goes straight to `main`: it gets the `dev` to `main`
+  release PR and release-plz's `chore: release` PR, and the maintainer merges
+  both.
+- The PR title is the Conventional Commit: it becomes the squash commit and
+  the changelog line. The body has `Closes #<n>`; a `BREAKING CHANGE:` footer
+  goes in the PR body.
+- `needs-human` waits on the maintainer and is never dispatched.
+
 ## Releases
 
 **Stage 17 set up release-plz in git-only mode, mirrored from saola-panel.**
