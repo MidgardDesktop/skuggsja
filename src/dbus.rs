@@ -1998,7 +1998,7 @@ fn spawn_daemon_detached() -> Result<(), ClientError> {
 pub(crate) fn spawn_window_process(mode: &str) -> Result<(), std::io::Error> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    command.arg("window");
+    command.args(crate::config::forwarded_args()).arg("window");
     if let Some(path) = mode.strip_prefix("edit:") {
         command.arg("edit").arg(path);
     }

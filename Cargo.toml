@@ -34,6 +34,11 @@ iced_layershell = "0.19"
 # name, and `image` includes its `image-without-codecs`. Never `branch = "main"`; see
 # AGENTS.md, Design language.
 libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
+# The shared Midgard settings file: this app reads the `[capture]` table of
+# `config.toml` with it. Same repository and tag as `libmidgard`; the two move together.
+# Default features only: `write` stays off (this app never writes the file) and so does
+# `watch` (settings are read once, at start).
+midgard-config = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
 # D-Bus. `default-features = false` drops zbus's default `async-io` runtime; `tokio`
 # makes it share the one runtime this crate ever spins up — iced's `tokio` feature
 # builds it for the daemon/window processes (same teaching note as the panel's
@@ -77,7 +82,8 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 # same crate/feature covers `foreign_toplevel` if window-geometry capture (Stage 2/7)
 # ends up needing it. Resolves to 0.3.12.
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-# `~/.config/saola/capture.toml`. Survey, 2026-08-08 (Stage 4 — the KDL → TOML config
+# The TOML table type `config.rs` walks (the file itself is read by `midgard-config`).
+# Survey, 2026-08-08 (Stage 4 — the KDL → TOML config
 # migration decided with Jordan; see CLAUDE.md's amendment). Same hand-walked-not-derived
 # posture as Stage 1's `kdl` pick it replaces: precise per-knob warnings, explicit code
 # reads better for CLAUDE.md's teaching-note rule than a one-shot `serde::Deserialize`

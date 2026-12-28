@@ -8,7 +8,7 @@
 //!
 //! 1. **Resolve and create the save directory.** If this fails, nothing else
 //!    has happened yet, so the error is clean and nothing is half-done.
-//! 2. **Encode.** WebP (lossy, `webp-quality` from `capture.toml`) or PNG
+//! 2. **Encode.** WebP (lossy, `webp-quality` from `config.toml`) or PNG
 //!    (lossless), plus the optional PNG sidecar.
 //! 3. **Write, atomically.** Every file lands as `.name.part` in the target
 //!    directory and is then `rename`d into place. A `rename` within one
@@ -111,7 +111,7 @@ impl fmt::Display for StorageError {
         match self {
             StorageError::NoSaveDir => write!(
                 f,
-                "nowhere to save: no --output, no save-dir in capture.toml, and $HOME is unset"
+                "nowhere to save: no --output, no save-dir under [capture] in config.toml, and $HOME is unset"
             ),
             StorageError::CreateDir { path, source } => {
                 write!(f, "could not create {}: {source}", path.display())

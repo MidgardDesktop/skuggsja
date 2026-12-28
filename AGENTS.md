@@ -32,9 +32,9 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > `Id` is `io.nodetwo.Midgard.Capture`, because other programs can match on
 > these and the program's own name must not be in them. Nothing reads an old
 > name. The layer-shell namespaces (`saola-capture`, `saola-capture-overlay`,
-> `saola-capture-countdown`), `~/.config/saola`, `$SAOLA_CONFIG_DIR` and
-> `~/.local/share/saola/capture` keep theirs. The stage records below keep the
-> names of their time. The local checkout folder is still `saola-capture`.
+> `saola-capture-countdown`) and `~/.local/share/saola/capture` keep theirs
+> (`~/.config/saola` and `$SAOLA_CONFIG_DIR` have since been retired: see
+> Conventions, Config). The stage records below keep the names of their time. The local checkout folder is still `saola-capture`.
 >
 > **2026-12-25, issue #2**: the D-Bus prefix changed from `io.saola` to
 > `io.nodetwo.Midgard` (bus name, interface and object path). Methods, signals,
@@ -600,7 +600,7 @@ cargo run -- window edit <path>    # boots straight into the real annotation edi
                                    # text/step/blur/pixelate added Stage 15) — crop/arrow/rectangle/
                                    # ellipse/freehand/text/step/blur/pixelate, undo/redo, an export
                                    # panel (format/quality), Save/Save As/Copy/Save & Copy
-cargo run -- --config-dir ~/scratch shot --fullscreen  # capture.toml from an alternate dir
+cargo run -- --config-dir ~/scratch shot --fullscreen  # config.toml from an alternate dir
 ```
 
 **Stage 16's History screen** is reached from the app window's Main tab
@@ -717,7 +717,7 @@ here, because niri serves `org.gnome.Mutter.ScreenCast` on the session bus
 and the daemon reaches it over that same `Connection`, so isolating the bus
 isolates the cast away too. With the name unowned, run the test daemon on the
 real session bus with `XDG_DATA_HOME` pointed at a temp dir and a
-`--config-dir` whose `capture.toml` sets `save-dir` to a temp dir (the
+`--config-dir` whose `config.toml` sets `save-dir` under `[capture]` to a temp dir (the
 **daemon's** environment decides where files land, but `save-dir` travels
 from the *CLI's* config over the bus — see `RecordOptions::to_dbus_options`).
 Teardown checklist grows one item: `niri msg casts` → "No screencasts",
@@ -1313,20 +1313,25 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     GPL-3.0-or-later's terms even though this repo's source stays dual
     MIT/Apache-2.0. This is the same posture `saola-panel` already accepts
     with the same dependency — not a new decision, flagged for awareness.
-- **Config**: `~/.config/saola/capture.toml`, `toml = "0.9"` (same major line
-  `libmidgard`'s own `midgard-theme` crate already pulls in — unifies to one
-  resolved `toml` version instead of two), hand-walked over `toml::Table`
-  (no `serde::Deserialize` on `CaptureConfig` itself) for per-knob warnings;
-  bad knob → warn + that knob's default; bad file → warn + all defaults,
-  still start. Sibling resolution order (`--config-dir` >
-  `$SAOLA_CONFIG_DIR` > `$XDG_CONFIG_HOME/saola` > `~/.config/saola`).
-  **Migrated from KDL in Stage 4** — same knobs, names, defaults, and
-  `CaptureConfig` API as the Stage 3 KDL version; only the file format and
-  `src/config.rs`'s parsing internals changed. Schema (landed Stage 4,
-  `src/config.rs`; verbatim in the Stage 4 handoff for Stage 17's README).
-  Bare top-level keys, no `[capture]` wrapper table — the file is already
-  capture's own, so there's no sibling config to disambiguate against:
+- **Config**: the `[capture]` table of the shared
+  `~/.config/midgard/config.toml`, read with `midgard-config` (default
+  features only: the app **never writes** the file, and reads it once, at
+  start). `src/config.rs` takes the table as a `toml::Table` and reads it one
+  setting at a time (no `serde::Deserialize` on `CaptureConfig`, which would
+  turn one bad value into defaults for the whole table): bad setting → one
+  warning + that setting's default; broken file → one warning + all
+  defaults, still start; no file or no table → defaults, silently. Folder
+  order: `--config-dir` > `$MIDGARD_CONFIG_DIR` > `$XDG_CONFIG_HOME/midgard`
+  > `~/.config/midgard`; with no `config.toml` there, `midgard-config` reads
+  `$XDG_CONFIG_DIRS`. A process hands its `--config-dir` to the windows it
+  spawns (`config::forwarded_args`); `open` cannot, because `OpenWindow` has
+  no argument for it. Wherever earlier sections say `capture.toml`, they mean
+  this table. An old `capture.toml` (in that folder or the old
+  `~/.config/saola`) is never read or converted: the process that loads
+  settings prints one notice naming both files. `$SAOLA_CONFIG_DIR` is not
+  read. Schema, all under `[capture]`:
   ```toml
+  [capture]
   save-dir = "~/Pictures/Screenshots"  # default: unset (storage.rs falls back to ~/Pictures/Captures)
   image-format = "webp"                # "webp" | "png", default "webp"
   webp-quality = 90                    # 1..=100, default 90 (WebP only; PNG is lossless) — added Stage 5
@@ -1362,10 +1367,6 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   toasts = true                        # the saola-notifications kill-switch, default true
   copy = true                          # default true
   ```
-  A `capture.kdl` found in the resolved config dir with no `capture.toml`
-  next to it logs a one-line migration hint naming both paths (a warning,
-  not an error — `capture.kdl` is no longer read at all; defaults still
-  apply until it's ported by hand).
 - **Saved captures and the history index** (`src/storage.rs`, Stage 5).
   Files go to `--output` > `save-dir` > `~/Pictures/Captures` (created on
   demand), named `Screenshot_YYYY-MM-DD_HH-MM-SS.<ext>` in **local** time,
@@ -1571,9 +1572,9 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   clobber each other — an intermittent ~1-in-15 failure that looks like a
   filesystem flake. The shape to copy instead: the environment is read once
   at a thin production wrapper (`storage::save_capture`,
-  `storage::history_path`, `CaptureConfig::resolve_path`), and the logic underneath
+  `storage::history_path`, `CaptureConfig::load`), and the logic underneath
   takes the resolved path as an argument (`storage::save_capture_indexing_to`,
-  `storage::history_dir`, `config::config_dir_from`); tests call the
+  `storage::history_dir`, `config::config_folder`); tests call the
   argument-taking half. **The nested-niri rule
   (binding, from saola-lockscreen/CLAUDE.md)**: anything mapping overlay
   surfaces or grabbing the keyboard is live-tested against a nested niri
@@ -1694,7 +1695,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   - **A scratch null sink, never Jordan's speakers.** `pactl load-module
     module-null-sink sink_name=saola_test …` returns a module id; keep it and
     `pactl unload-module <id>` in the teardown. Point the recording at it with
-    `audio-system-source = "saola_test.monitor"` in the test `capture.toml`
+    `audio-system-source = "saola_test.monitor"` in the test `config.toml`
     (which also exercises the override knob) rather than by changing the
     default sink — **never `pactl set-default-sink`**, that is Jordan's
     session state. Route a test player into it with `pactl move-sink-input

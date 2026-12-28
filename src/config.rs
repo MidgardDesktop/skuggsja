@@ -1,65 +1,40 @@
-//! `~/.config/saola/capture.toml` — the user-facing capture defaults every
-//! CLI verb and the daemon read at boot (PLAN.md Stage 4).
+//! Settings: the `[capture]` table of the shared Midgard config file,
+//! `~/.config/midgard/config.toml`, which every Midgard app reads.
 //!
-//! # Why `toml`, and why by hand (teaching note)
+//! `midgard-config` finds and reads the file. This module takes the table as a
+//! plain [`toml::Table`] and reads it one setting at a time, instead of
+//! deriving `serde::Deserialize` on [`CaptureConfig`]: with a derived type,
+//! one bad value would turn the whole table into defaults, and the warning
+//! could not name the setting.
 //!
-//! **2026-08-08, Stage 4**: this module was KDL through Stage 3; the
-//! config-format decision (made with Jordan, see CLAUDE.md's amendment)
-//! moved it to TOML before anything else consumed the KDL shape. See the
-//! `toml` vs `toml_edit` vs `basic-toml` survey in `Cargo.toml`'s dependency
-//! essay for the crate pick; the short version is that [`toml::Table`] is
-//! walked explicitly here — `table.get("save-dir")`, `.as_str()`, … —
-//! instead of deriving `serde::Deserialize` on [`CaptureConfig`] itself, for
-//! the same two reasons the KDL version gave: a newer-to-Rust reader can
-//! trace an explicit walk line by line (CLAUDE.md's teaching-note rule), and
-//! a hand-written extractor can name exactly *which* knob was bad
-//! ("unrecognized image-format \"jpeg\" — using default") in a way a
-//! one-shot "deserialize failed" error cannot. **`toml`'s default features
-//! do pull in `serde`** — the crate uses it internally to give `Table`/
-//! `Value` their own `Deserialize` impls — but that is `toml` deserializing
-//! into its own generic value tree, not this module deriving anything on
-//! `CaptureConfig`; the hand-walked, per-knob-warning posture is unchanged
-//! from the KDL version.
+//! # Resilience rules (binding, see `AGENTS.md`)
 //!
-//! # No wrapper table (a deliberate schema choice)
+//! - **No file, or no `[capture]` table** gives the defaults, silently.
+//! - **A broken file** (not valid TOML, unreadable, or `capture` is not a
+//!   table) gives one warning and all the defaults.
+//! - **One bad setting** gives one warning and that setting's default. The
+//!   others still apply.
 //!
-//! Stage 3's `capture.kdl` wrapped every knob in a top-level `capture { }`
-//! node, mirroring the panel's `panel { }`. TOML has no reason to copy that:
-//! `capture.toml` is already this app's own file (nothing else will ever
-//! read it), so every knob is a **bare top-level key**
-//! (`image-format = "webp"`, not `[capture]\nimage-format = "webp"`) —
-//! one less level of nesting to walk and to hand-write. Bare keys with a
-//! dash parse fine unquoted in TOML (`image-format`, `save-dir`, … are all
-//! valid bare keys — TOML's "bare key" grammar allows `-` alongside
-//! alphanumerics and `_`), so the kebab-case knob names carry over from the
-//! KDL schema unchanged.
+//! The app only reads the file. The old `capture.toml` is neither read nor
+//! converted; [`old_file_notice`] only checks that it is there.
 //!
-//! # Resilience rules (binding — CLAUDE.md's Config bullet)
+//! # Which folder
 //!
-//! - **No file at all** → [`CaptureConfig::default`], silently. The
-//!   expected case for anyone who hasn't written a `capture.toml` yet.
-//! - **File present but not valid TOML** ("garbage") → one `eprintln!`
-//!   naming the file and the parse error, then the whole config falls back
-//!   to [`CaptureConfig::default`] — not a partial merge. A document that
-//!   doesn't even parse gives this module nothing safe to partially trust.
-//! - **File parses, but one knob's *value* is nonsense** (an unrecognized
-//!   `image-format`, a `delay` that isn't a non-negative integer, …) →
-//!   warn on that one knob, keep parsing the rest of the document, and
-//!   default just that knob. A typo in `delay` must not blank out
-//!   `save-dir`.
-//! - **A `capture.kdl` is found but no `capture.toml`** → a one-line
-//!   migration hint naming both paths, then defaults (a warning, not an
-//!   error — see [`CaptureConfig::load_from`]).
-//!
-//! Every path is unit-tested below (`default_config_parses`,
-//! `full_config_parses`, `partial_config_parses`,
-//! `garbage_file_falls_back_to_defaults`, `missing_file_falls_back_to_defaults`,
-//! plus one nonsense-value test per knob).
+//! `--config-dir`, then `$MIDGARD_CONFIG_DIR`, then `$XDG_CONFIG_HOME/midgard`,
+//! then `~/.config/midgard` ([`config_folder`]). With no `config.toml` there,
+//! `midgard-config` reads the system one in `$XDG_CONFIG_DIRS`.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use midgard::theme::paths::Env;
+use midgard_config::Config;
 use toml::Table;
+
+/// The name of this app's table in the shared `config.toml`.
+const TABLE: &str = "capture";
 
 /// `image-format = "webp"|"png"` — the still-image codec `storage.rs`
 /// (Stage 5) encodes into. WebP is the default per Architecture
@@ -197,12 +172,7 @@ pub(crate) fn parse_audio(value: &str) -> Option<Option<AudioSource>> {
     }
 }
 
-/// The whole of `capture.toml`, resolved to typed values.
-///
-/// **Unchanged from Stage 3's KDL-backed version** — same fields, same
-/// defaults, same public API. Only the file format and this struct's
-/// parsing internals moved; every caller in `main.rs`/`cli.rs` is untouched
-/// by this stage.
+/// The whole `[capture]` table, resolved to typed values.
 ///
 /// **Not `Eq`** since Stage 13: `audio-offset` is a float (seconds), and
 /// `f64` has no total equality. Nothing in this crate needs `Eq` on a config
@@ -292,8 +262,8 @@ impl Default for CaptureConfig {
     /// WebP, no PNG sidecar, HEVC preset, cursor visible, no delay, toasts
     /// on, clipboard copy on — the Architecture's own stated defaults
     /// ("always-on `--copy` default", "space-efficient formats first").
-    /// This is also what an absent `capture.toml` produces, and what a
-    /// garbage one falls back to in full.
+    /// This is also what an absent file or table produces, and what a broken
+    /// file falls back to in full.
     fn default() -> Self {
         CaptureConfig {
             save_dir: None,
@@ -314,145 +284,86 @@ impl Default for CaptureConfig {
     }
 }
 
-/// A TOML document that failed to parse at all — the one `Err` this module
-/// produces. Every other problem (an absent knob, a bad knob value) resolves
-/// to a default and is reported with `eprintln!` instead — see the module
-/// doc comment's resilience rules.
-#[derive(Debug)]
-pub struct ConfigError(toml::de::Error);
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
 impl CaptureConfig {
-    /// Where `capture.toml` lives: the resolved config **directory** joined
-    /// with the fixed file name. Resolution order, most-specific first
-    /// (identical shape to `saola-panel::config::PanelConfig::resolve_path`,
-    /// and to this repo's own CLAUDE.md Config bullet — unchanged by this
-    /// stage):
-    ///
-    /// 1. **`--config-dir <dir>`** — a per-run override.
-    /// 2. **`$SAOLA_CONFIG_DIR`** — the Saola desktop's own env var.
-    /// 3. **`$XDG_CONFIG_HOME/saola`** — the XDG base-directory spec.
-    /// 4. **`~/.config/saola`** — the spec's own fallback for an unset
-    ///    `$XDG_CONFIG_HOME`.
-    ///
-    /// `None` only when nothing in the chain resolves (no flag, no Saola or
-    /// XDG var, and no `$HOME`) — treated the same as "no file": defaults.
-    pub fn resolve_path(cli_dir: Option<&Path>) -> Option<PathBuf> {
-        config_dir_from(
-            cli_dir,
-            std::env::var_os("SAOLA_CONFIG_DIR"),
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-        )
-        .map(|dir| dir.join("capture.toml"))
+    /// Load the settings, once, when a process starts. `cli_dir` is
+    /// `--config-dir`. Never fails: every problem is a line on stderr and a
+    /// default.
+    pub fn load(cli_dir: Option<&Path>) -> Self {
+        let env = Env::from_process();
+        let folder = config_folder(cli_dir, env.clone());
+        if let Some(notice) = old_file_notice(folder.as_deref(), &env) {
+            eprintln!("skuggsja: {notice}");
+        }
+        // With no folder (no `$HOME` and nothing else set), `Config::new`
+        // still reads the system file.
+        let source = match folder {
+            Some(folder) => Config::in_dir(folder),
+            None => Config::new(),
+        };
+        let (config, warnings) = Self::load_from(&source);
+        for warning in warnings {
+            eprintln!("skuggsja: {warning}");
+        }
+        config
     }
 
-    /// Load the config at boot from the path [`Self::resolve_path`] gave
-    /// the caller (`None` loads pure defaults — a container/CI environment
-    /// with no `$HOME` is "no config is possible here", not "broken
-    /// config"). Never fails: every error path warns (via `eprintln!`,
-    /// matching the panel's convention) and returns a value, never
-    /// propagating a `Result` up to `main`.
-    pub fn load(path: Option<&Path>) -> Self {
-        let Some(path) = path else {
-            return Self::default();
-        };
-        Self::load_from(path)
-    }
-
-    fn load_from(path: &Path) -> Self {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            // Covers both "the file doesn't exist" (the common case) and
-            // any other I/O error (permissions, …) — both degrade to
-            // defaults silently, same as the panel's loader. A missing
-            // `capture.toml` is also the trigger for the one-time
-            // `capture.kdl`-migration hint below (item 4, Stage 4's own
-            // job) — a sibling `capture.kdl` next to an absent
-            // `capture.toml` almost certainly means an un-migrated Stage 3
-            // config, so the hint names both paths without treating it as
-            // an error (defaults still apply either way).
-            Err(_) => {
-                warn_if_stale_kdl_sibling(path);
-                return Self::default();
-            }
-        };
-        match Self::parse(&contents) {
-            Ok(config) => config,
-            Err(err) => {
-                eprintln!(
-                    "skuggsja: {} is not valid TOML ({err}) — using defaults",
-                    path.display()
-                );
-                Self::default()
-            }
+    /// The settings in `source`, and what to tell the user about them.
+    fn load_from(source: &Config) -> (Self, Vec<String>) {
+        let loaded = source.load::<Table>(TABLE);
+        match loaded.error {
+            // The error names the file and the line.
+            Some(error) => (Self::default(), vec![format!("{error} — using defaults")]),
+            None => Self::from_table(&loaded.settings),
         }
     }
 
-    /// Parse a `capture.toml` document's contents into a [`CaptureConfig`].
-    ///
-    /// Returns `Err` **only** if `contents` isn't valid TOML at all — every
-    /// other problem (an absent knob, a bad knob value) resolves to a
-    /// default and is reported with `eprintln!`. This is the function the
-    /// unit tests below exercise directly.
-    pub fn parse(contents: &str) -> Result<Self, ConfigError> {
-        // No `[capture]` wrapper table (see the module doc comment): every
-        // knob is a bare top-level key, so `body` is just the parsed
-        // top-level table itself — no `.get("capture")` indirection like
-        // the KDL version needed.
-        let body: Table = contents.parse().map_err(ConfigError)?;
+    /// Read each setting of the `[capture]` table on its own, so that a bad
+    /// one costs only itself. Returns one warning for each bad setting.
+    fn from_table(body: &Table) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let w = &mut warnings;
 
-        let save_dir = read_str(&body, "save-dir").map(expand_tilde);
+        let save_dir = read_str(body, "save-dir", w).map(expand_tilde);
 
-        let image_format = read_str(&body, "image-format")
-            .and_then(|value| match_or_warn(value, "image-format", ImageFormat::parse))
+        let image_format = read_str(body, "image-format", w)
+            .and_then(|value| match_or_warn(value, "image-format", ImageFormat::parse, w))
             .unwrap_or_default();
 
-        let webp_quality = read_webp_quality(&body).unwrap_or(DEFAULT_WEBP_QUALITY);
+        let webp_quality = read_webp_quality(body, w).unwrap_or(DEFAULT_WEBP_QUALITY);
 
-        let png_also = read_bool(&body, "png-also").unwrap_or(false);
+        let png_also = read_bool(body, "png-also", w).unwrap_or(false);
 
-        let video_preset = read_str(&body, "video-preset")
-            .and_then(|value| match_or_warn(value, "video-preset", VideoPreset::parse))
+        let video_preset = read_str(body, "video-preset", w)
+            .and_then(|value| match_or_warn(value, "video-preset", VideoPreset::parse, w))
             .unwrap_or_default();
 
         // Same `expand_tilde` treatment `save-dir` gets: nothing else in the
         // process will expand it, and `~/dev/...` is a plausible thing to
         // write even though render nodes live under `/dev`.
-        let vaapi_device = read_str(&body, "vaapi-device").map(expand_tilde);
+        let vaapi_device = read_str(body, "vaapi-device", w).map(expand_tilde);
 
-        // **Stage 13.** `audio` is the one knob whose "off" answer is also a
-        // legal *value*, so it goes through `parse_audio`'s double `Option`
-        // rather than `match_or_warn`'s single one: an unrecognized word must
-        // warn and default (to "no audio"), while the word `"none"` must
-        // resolve to "no audio" silently, and those two paths would be
-        // indistinguishable otherwise.
-        let audio = match read_str(&body, "audio") {
-            Some(value) => match_or_warn(value, "audio", parse_audio).flatten(),
-            None => None,
-        };
+        // `audio` is the one setting whose "off" answer is also a legal
+        // *value*, so it goes through `parse_audio`'s double `Option`: an
+        // unrecognized word must warn and default (to "no audio"), while the
+        // word `"none"` must resolve to "no audio" silently.
+        let audio = read_str(body, "audio", w)
+            .and_then(|value| match_or_warn(value, "audio", parse_audio, w))
+            .flatten();
         // Device names are taken as written — see the fields' own doc
         // comments for why this module deliberately does not check them.
-        let audio_mic_source = read_str(&body, "audio-mic-source").map(str::to_string);
-        let audio_system_source = read_str(&body, "audio-system-source").map(str::to_string);
-        let audio_offset = read_audio_offset(&body).unwrap_or(crate::audio::DEFAULT_SYNC_OFFSET);
+        let audio_mic_source = read_str(body, "audio-mic-source", w).map(str::to_string);
+        let audio_system_source = read_str(body, "audio-system-source", w).map(str::to_string);
+        let audio_offset = read_audio_offset(body, w).unwrap_or(crate::audio::DEFAULT_SYNC_OFFSET);
 
-        let cursor = read_bool(&body, "cursor").unwrap_or(true);
+        let cursor = read_bool(body, "cursor", w).unwrap_or(true);
 
-        let delay = read_delay(&body).unwrap_or(0);
+        let delay = read_delay(body, w).unwrap_or(0);
 
-        let toasts = read_bool(&body, "toasts").unwrap_or(true);
+        let toasts = read_bool(body, "toasts", w).unwrap_or(true);
 
-        let copy = read_bool(&body, "copy").unwrap_or(true);
+        let copy = read_bool(body, "copy", w).unwrap_or(true);
 
-        Ok(CaptureConfig {
+        let config = CaptureConfig {
             save_dir,
             image_format,
             webp_quality,
@@ -467,60 +378,72 @@ impl CaptureConfig {
             delay,
             toasts,
             copy,
-        })
+        };
+        (config, warnings)
     }
 }
 
-/// Stage 4's migration hint (PLAN.md item 4): a `capture.toml` that doesn't
-/// exist yet is unremarkable on its own (the common "haven't configured
-/// anything" case), but if a **sibling `capture.kdl`** sits right next to
-/// where `capture.toml` would go, it's very likely a Stage-3-era config that
-/// nobody has ported — worth one `eprintln!` naming both paths so the fix is
-/// obvious, without turning it into an error (defaults still apply exactly
-/// as they would for any other missing file).
-fn warn_if_stale_kdl_sibling(toml_path: &Path) {
-    let kdl_path = toml_path.with_file_name("capture.kdl");
-    if kdl_path.is_file() {
-        eprintln!(
-            "skuggsja: found {} but no {} — capture.kdl is no longer read (Stage 4 \
-             migrated config to TOML); copy its knobs into {} using the same names, or \
-             delete it to stop seeing this hint — using defaults for now",
-            kdl_path.display(),
-            toml_path.display(),
-            toml_path.display()
-        );
+/// The folder `config.toml` is read from: `--config-dir`, then
+/// `$MIDGARD_CONFIG_DIR`, then the Midgard default. The environment is an
+/// argument so that the order can be tested without changing this process's.
+///
+/// `None` when nothing names a folder (no `$HOME` either).
+fn config_folder(cli_dir: Option<&Path>, mut env: Env) -> Option<PathBuf> {
+    if let Some(dir) = cli_dir {
+        env.midgard_config_dir = Some(dir.as_os_str().to_os_string());
+    }
+    env.config_dir()
+}
+
+/// The notice for a `capture.toml` that is still around: in the config folder,
+/// or where the app used to look by default. Its existence is all that is
+/// checked; the file is never opened. At most one notice, however many files.
+fn old_file_notice(folder: Option<&Path>, env: &Env) -> Option<String> {
+    let set = |value: &Option<OsString>| value.clone().filter(|value| !value.is_empty());
+    let old_default = set(&env.xdg_config_home)
+        .map(PathBuf::from)
+        .or_else(|| set(&env.home).map(|home| PathBuf::from(home).join(".config")))
+        .map(|config| config.join("saola"));
+
+    let old = [folder.map(Path::to_path_buf), old_default]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("capture.toml"))
+        .find(|path| path.is_file())?;
+    let new = folder.map_or_else(
+        || PathBuf::from("config.toml"),
+        |folder| folder.join("config.toml"),
+    );
+    Some(format!(
+        "{} is no longer read — move its settings into the [{TABLE}] table of {}",
+        old.display(),
+        new.display()
+    ))
+}
+
+/// The `--config-dir` this process was started with, for the windows it opens.
+static CLI_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep `--config-dir` so that [`forwarded_args`] can hand it on. `main` calls
+/// this once.
+pub fn remember_cli_dir(dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        // A second call would be a second `main`; the first value stands.
+        let _ = CLI_DIR.set(dir.to_path_buf());
     }
 }
 
-/// The testable core of [`CaptureConfig::resolve_path`]'s directory chain:
-/// takes every environment variable as a plain argument instead of reading
-/// the environment itself, so precedence can be unit-tested without
-/// mutating (and thereby racing every other test in this binary against)
-/// the process's real environment. Identical logic to the panel's
-/// `config_dir_from` — an env var set to the **empty string** is treated
-/// as unset and falls through to the next rung (the XDG spec's own rule
-/// for `$XDG_CONFIG_HOME`, applied uniformly to `$SAOLA_CONFIG_DIR` too).
-fn config_dir_from(
-    cli: Option<&Path>,
-    saola: Option<std::ffi::OsString>,
-    xdg: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if let Some(dir) = cli {
-        return Some(dir.to_path_buf());
+/// The arguments to put in front of `window` when this process spawns one, so
+/// that the window reads the same config folder.
+pub fn forwarded_args() -> Vec<OsString> {
+    forwarded_args_for(CLI_DIR.get().map(PathBuf::as_path))
+}
+
+fn forwarded_args_for(dir: Option<&Path>) -> Vec<OsString> {
+    match dir {
+        Some(dir) => vec!["--config-dir".into(), dir.into()],
+        None => Vec::new(),
     }
-    if let Some(saola) = saola {
-        if !saola.is_empty() {
-            return Some(PathBuf::from(saola));
-        }
-    }
-    if let Some(xdg) = xdg {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("saola"));
-        }
-    }
-    home.filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".config/saola"))
 }
 
 /// A leading `~/` (or a bare `~`) expands against `$HOME`; anything else
@@ -532,7 +455,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 /// The testable core of [`expand_tilde`]: `$HOME` as a plain argument
 /// rather than read from the environment, for the same race-free-unit-test
-/// reason as [`config_dir_from`].
+/// reason as [`config_folder`].
 fn expand_tilde_with_home(path: &str, home: Option<std::ffi::OsString>) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = home {
@@ -546,85 +469,101 @@ fn expand_tilde_with_home(path: &str, home: Option<std::ffi::OsString>) -> PathB
     PathBuf::from(path)
 }
 
-/// Applies `parser` to `value`; on `None`, warns (naming the offending knob
-/// and the value that didn't match) and returns `None` so the caller falls
-/// back to that knob's default — the per-knob half of the resilience rules.
-fn match_or_warn<T>(value: &str, knob: &str, parser: fn(&str) -> Option<T>) -> Option<T> {
+/// The one shape every warning has: the file, the table, then the problem.
+fn warn(warnings: &mut Vec<String>, problem: fmt::Arguments<'_>) {
+    warnings.push(format!("config.toml: [{TABLE}] {problem}"));
+}
+
+/// Applies `parser` to `value`; on `None`, warns (naming the setting and the
+/// value that didn't match) and returns `None` so the caller falls back to
+/// that setting's default.
+fn match_or_warn<T>(
+    value: &str,
+    knob: &str,
+    parser: fn(&str) -> Option<T>,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
     let parsed = parser(value);
     if parsed.is_none() {
-        eprintln!("skuggsja: capture.toml: unrecognized {knob} \"{value}\" — using default");
+        warn(
+            warnings,
+            format_args!("{knob}: unrecognized value \"{value}\" — using default"),
+        );
     }
     parsed
 }
 
-/// `table.get(name)` as a string, if the key exists and its value is a TOML
-/// string. A key present but holding a non-string value falls through to
-/// `None` — same "absent knob" fallback path as a genuinely missing key.
-fn read_str<'a>(table: &'a Table, name: &str) -> Option<&'a str> {
-    table.get(name)?.as_str()
-}
-
-/// `table.get(name)` as a `bool`. A present-but-non-boolean value (`cursor
-/// = "yes"`, say) warns and falls back to that knob's default, same as an
-/// unrecognized `image-format`.
-fn read_bool(table: &Table, name: &str) -> Option<bool> {
+/// `table.get(name)` as a string. A value of another type warns.
+fn read_str<'a>(table: &'a Table, name: &str, warnings: &mut Vec<String>) -> Option<&'a str> {
     let value = table.get(name)?;
-    match value.as_bool() {
-        Some(b) => Some(b),
-        None => {
-            eprintln!("skuggsja: capture.toml: {name} {value} is not a boolean — using default");
-            None
-        }
+    let text = value.as_str();
+    if text.is_none() {
+        warn(
+            warnings,
+            format_args!("{name}: {value} is not a string — using default"),
+        );
     }
+    text
 }
 
-/// `delay = <secs>` as a non-negative integer count of seconds. Only TOML
-/// integers qualify (a fractional delay isn't meaningful at the countdown
-/// granularity Stage 8 builds), and only non-negative ones — a negative
-/// delay means nothing. Both warn and default, the same per-knob rule
-/// every other bad value gets.
-fn read_delay(table: &Table) -> Option<u32> {
+/// `table.get(name)` as a `bool`. A value of another type warns.
+fn read_bool(table: &Table, name: &str, warnings: &mut Vec<String>) -> Option<bool> {
+    let value = table.get(name)?;
+    let flag = value.as_bool();
+    if flag.is_none() {
+        warn(
+            warnings,
+            format_args!("{name}: {value} is not a boolean — using default"),
+        );
+    }
+    flag
+}
+
+/// `delay = <secs>` as a non-negative integer count of seconds. A fraction or
+/// a negative number warns and defaults.
+fn read_delay(table: &Table, warnings: &mut Vec<String>) -> Option<u32> {
     let value = table.get("delay")?;
     match value.as_integer() {
         Some(secs) if secs >= 0 => Some(secs.min(u32::MAX as i64) as u32),
         _ => {
-            eprintln!(
-                "skuggsja: capture.toml: delay {value} is not a non-negative integer — using default"
+            warn(
+                warnings,
+                format_args!("delay: {value} is not a non-negative integer — using default"),
             );
             None
         }
     }
 }
 
-/// `webp-quality = <1..=100>`. Same per-knob rule as [`read_delay`]: only a
-/// TOML integer qualifies, and only one inside libwebp's own accepted range
-/// — a `0` would be a legal libwebp value but produces an unusable image, so
-/// the floor is 1 and anything outside warns and defaults rather than being
-/// silently clamped (a clamp would hide a typo'd `webp-quality = 900`).
-fn read_webp_quality(table: &Table) -> Option<u8> {
+/// `webp-quality = <1..=100>`. A `0` would be a legal libwebp value but
+/// produces an unusable image, so the floor is 1 and anything outside warns
+/// and defaults rather than being silently clamped (a clamp would hide a
+/// typo'd `webp-quality = 900`).
+fn read_webp_quality(table: &Table, warnings: &mut Vec<String>) -> Option<u8> {
     let value = table.get("webp-quality")?;
     match value.as_integer() {
         Some(quality) if (1..=100).contains(&quality) => Some(quality as u8),
         _ => {
-            eprintln!(
-                "skuggsja: capture.toml: webp-quality {value} is not an integer in 1..=100 \
-                 — using default ({DEFAULT_WEBP_QUALITY})"
+            warn(
+                warnings,
+                format_args!(
+                    "webp-quality: {value} is not an integer in 1..=100 — using default \
+                     ({DEFAULT_WEBP_QUALITY})"
+                ),
             );
             None
         }
     }
 }
 
-/// `audio-offset = <seconds>` — **Stage 13**'s A/V calibration knob.
+/// `audio-offset = <seconds>`, the A/V calibration knob.
 ///
 /// Accepts a TOML float *or* integer (`audio-offset = 0` is a reasonable
 /// thing to write), and only values inside ±[`MAX_AUDIO_OFFSET`]: a correction
 /// larger than that is a typo (a millisecond value written as seconds, say),
 /// and applying it would silently produce a recording whose audio is seconds
-/// out — far worse than the small residual it was meant to fix. Out of range,
-/// non-finite, or the wrong type all warn and default, the same per-knob rule
-/// every other value gets.
-fn read_audio_offset(table: &Table) -> Option<f64> {
+/// out.
+fn read_audio_offset(table: &Table, warnings: &mut Vec<String>) -> Option<f64> {
     let value = table.get("audio-offset")?;
     let seconds = value
         .as_float()
@@ -632,9 +571,12 @@ fn read_audio_offset(table: &Table) -> Option<f64> {
     match seconds {
         Some(seconds) if seconds.is_finite() && seconds.abs() <= MAX_AUDIO_OFFSET => Some(seconds),
         _ => {
-            eprintln!(
-                "skuggsja: capture.toml: audio-offset {value} is not a number of seconds \
-                 within ±{MAX_AUDIO_OFFSET} — using default"
+            warn(
+                warnings,
+                format_args!(
+                    "audio-offset: {value} is not a number of seconds within \
+                     ±{MAX_AUDIO_OFFSET} — using default"
+                ),
             );
             None
         }
@@ -651,13 +593,40 @@ const MAX_AUDIO_OFFSET: f64 = 5.0;
 mod tests {
     use super::*;
 
-    /// An absent file (an empty document, which is what `load_from` sees
-    /// when the real file is missing and falls back before ever calling
-    /// `parse`) yields exactly the hardcoded defaults.
+    /// The settings a `[capture]` table with this body gives.
+    fn parse(body: &str) -> CaptureConfig {
+        CaptureConfig::from_table(&body.parse::<Table>().expect("well-formed TOML")).0
+    }
+
+    /// A scratch folder of its own for one test, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("skuggsja-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Load `config.toml` with this content through the real loader.
+    fn load(name: &str, content: &str) -> (CaptureConfig, Vec<String>) {
+        let dir = scratch(name);
+        std::fs::write(dir.join("config.toml"), content).expect("write");
+        let loaded = CaptureConfig::load_from(&Config::in_dir(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+        loaded
+    }
+
+    fn env(midgard: Option<&str>, xdg: Option<&str>, home: Option<&str>) -> Env {
+        Env {
+            midgard_config_dir: midgard.map(Into::into),
+            xdg_config_home: xdg.map(Into::into),
+            home: home.map(Into::into),
+            ..Env::default()
+        }
+    }
+
     #[test]
-    fn default_config_parses() {
-        let config = CaptureConfig::parse("").expect("an empty document is valid TOML");
-        assert_eq!(config, CaptureConfig::default());
+    fn an_empty_table_gives_the_defaults() {
+        assert_eq!(parse(""), CaptureConfig::default());
     }
 
     /// Every knob PLAN.md lists, set to non-default values, all land
@@ -681,7 +650,7 @@ mod tests {
             toasts = false
             copy = false
         "#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
 
         assert_eq!(
             config.save_dir,
@@ -718,7 +687,7 @@ mod tests {
     #[test]
     fn audio_defaults_to_none_however_it_is_spelled_or_mis_spelled() {
         for toml in ["", r#"audio = "none""#, r#"audio = "bluetooth""#] {
-            let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+            let config = parse(toml);
             assert_eq!(config.audio, None, "{toml}");
         }
     }
@@ -730,8 +699,7 @@ mod tests {
             ("system", AudioSource::System),
             ("both", AudioSource::Both),
         ] {
-            let config =
-                CaptureConfig::parse(&format!("audio = \"{value}\"")).expect("well-formed TOML");
+            let config = parse(&format!("audio = \"{value}\""));
             assert_eq!(config.audio, Some(expected));
             assert_eq!(expected.as_str(), value, "the vocabulary round-trips");
         }
@@ -746,7 +714,7 @@ mod tests {
             audio = "surround"
             audio-mic-source = "alsa_input.usb"
         "#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert_eq!(config.audio, None);
         assert_eq!(config.audio_mic_source.as_deref(), Some("alsa_input.usb"));
     }
@@ -755,14 +723,13 @@ mod tests {
     /// the fields' doc comments. It parses; `audio::plan_audio` warns.
     #[test]
     fn an_audio_source_that_cannot_exist_still_parses() {
-        let config =
-            CaptureConfig::parse(r#"audio-system-source = "nope.monitor""#).expect("valid TOML");
+        let config = parse(r#"audio-system-source = "nope.monitor""#);
         assert_eq!(config.audio_system_source.as_deref(), Some("nope.monitor"));
     }
 
     #[test]
     fn a_non_string_audio_source_falls_back_to_discovery() {
-        let config = CaptureConfig::parse("audio-mic-source = 7").expect("valid TOML");
+        let config = parse("audio-mic-source = 7");
         assert_eq!(config.audio_mic_source, None);
     }
 
@@ -774,7 +741,7 @@ mod tests {
             ("audio-offset = -0.25", -0.25),
             ("audio-offset = 5.0", MAX_AUDIO_OFFSET),
         ] {
-            let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+            let config = parse(toml);
             assert_eq!(config.audio_offset, expected, "{toml}");
         }
     }
@@ -787,7 +754,7 @@ mod tests {
             r#"audio-offset = "0.1s""#,
             "audio-offset = nan",
         ] {
-            let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+            let config = parse(toml);
             assert_eq!(
                 config.audio_offset,
                 crate::audio::DEFAULT_SYNC_OFFSET,
@@ -805,7 +772,7 @@ mod tests {
             image-format = "png"
             delay = 5
         "#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
 
         assert_eq!(config.image_format, ImageFormat::Png);
         assert_eq!(config.delay, 5);
@@ -827,7 +794,7 @@ mod tests {
     /// per-knob rule every other knob gets. **Stage 11.**
     #[test]
     fn a_non_string_vaapi_device_falls_back_to_discovery() {
-        let config = CaptureConfig::parse("vaapi-device = 128").expect("well-formed TOML");
+        let config = parse("vaapi-device = 128");
         assert_eq!(config.vaapi_device, None);
     }
 
@@ -836,76 +803,138 @@ mod tests {
     /// parses fine here and is warned about (and ignored) at encoder start.
     #[test]
     fn a_vaapi_device_that_cannot_exist_still_parses() {
-        let config =
-            CaptureConfig::parse(r#"vaapi-device = "/dev/dri/renderD999""#).expect("valid TOML");
+        let config = parse(r#"vaapi-device = "/dev/dri/renderD999""#);
         assert_eq!(
             config.vaapi_device,
             Some(PathBuf::from("/dev/dri/renderD999"))
         );
     }
 
-    /// Syntactically invalid TOML is the one case `parse` itself rejects.
+    // -- the file -------------------------------------------------------
+
     #[test]
-    fn garbage_is_rejected_by_parse() {
-        let result = CaptureConfig::parse("this is not = valid [[[ toml");
-        assert!(result.is_err());
+    fn the_capture_table_of_config_toml_is_read() {
+        let (config, warnings) = load(
+            "table",
+            "delay = 9\n[panel]\ndelay = 8\n[capture]\ndelay = 4\nimage-format = \"png\"\n",
+        );
+        assert_eq!(config.delay, 4);
+        assert_eq!(config.image_format, ImageFormat::Png);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// `load_from`'s fallback path, exercised end to end against a temp
-    /// file: a malformed file degrades to full defaults, with a warning.
     #[test]
-    fn garbage_file_falls_back_to_defaults() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("skuggsja-test-garbage-{}.toml", std::process::id()));
-        std::fs::write(&path, "this is not = valid [[[ toml").unwrap();
-
-        let config = CaptureConfig::load_from(&path);
-
-        std::fs::remove_file(&path).ok();
+    fn a_missing_file_gives_the_defaults_silently() {
+        let dir = scratch("missing");
+        let (config, warnings) = CaptureConfig::load_from(&Config::in_dir(&dir));
+        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(config, CaptureConfig::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// A missing file is not an error at all — same defaults, no crash.
     #[test]
-    fn missing_file_falls_back_to_defaults() {
-        let path = std::env::temp_dir().join("skuggsja-test-definitely-missing.toml");
-        std::fs::remove_file(&path).ok();
-
-        let config = CaptureConfig::load_from(&path);
-
+    fn a_missing_table_gives_the_defaults_silently() {
+        let (config, warnings) = load("no-table", "[panel]\nposition = \"top\"\n");
         assert_eq!(config, CaptureConfig::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// A missing `capture.toml` with a sibling `capture.kdl` still resolves
-    /// to defaults (not an error) — this only proves the migration-hint
-    /// path doesn't change the resolved config, since the hint itself is
-    /// `eprintln!`-only and not something a unit test can assert on
-    /// directly without capturing stderr.
     #[test]
-    fn missing_toml_with_stale_kdl_sibling_still_falls_back_to_defaults() {
-        let dir = std::env::temp_dir();
-        let toml_path = dir.join(format!(
-            "skuggsja-test-migration-{}.toml",
-            std::process::id()
-        ));
-        let kdl_path = toml_path.with_file_name(format!(
-            "skuggsja-test-migration-{}.kdl",
-            std::process::id()
-        ));
-        // Not a real sibling name collision (the two share the process-id
-        // stem, not the fixed "capture" stem `warn_if_stale_kdl_sibling`
-        // actually checks for), so this only exercises `load_from`'s
-        // missing-file branch safely under `cargo test`'s parallel runs —
-        // see `warn_if_stale_kdl_sibling`'s own doc comment for the real
-        // fixed-name behavior, which is by construction (`with_file_name
-        // ("capture.kdl")`) and not independently unit-tested here to avoid
-        // a shared fixed path across parallel test threads.
-        std::fs::remove_file(&toml_path).ok();
-        std::fs::remove_file(&kdl_path).ok();
+    fn a_broken_file_gives_all_defaults_and_one_warning() {
+        for content in ["[capture]\ndelay = 4\nnot [[[ toml", "capture = 5"] {
+            let (config, warnings) = load("broken", content);
+            assert_eq!(config, CaptureConfig::default(), "{content}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("config.toml:"), "{warnings:?}");
+        }
+    }
 
-        let config = CaptureConfig::load_from(&toml_path);
+    #[test]
+    fn each_bad_setting_gives_one_warning_and_the_others_apply() {
+        for setting in [
+            "save-dir",
+            "image-format",
+            "webp-quality",
+            "png-also",
+            "video-preset",
+            "vaapi-device",
+            "audio",
+            "audio-mic-source",
+            "audio-system-source",
+            "audio-offset",
+            "cursor",
+            "delay",
+            "toasts",
+            "copy",
+        ] {
+            // An array is the wrong type for every setting.
+            let other = if setting == "delay" {
+                "webp-quality = 5"
+            } else {
+                "delay = 5"
+            };
+            let (config, warnings) =
+                load("one-bad", &format!("[capture]\n{setting} = []\n{other}\n"));
+            assert_eq!(warnings.len(), 1, "{setting}: {warnings:?}");
+            assert!(warnings[0].contains(setting), "{warnings:?}");
+            let expected = parse(other);
+            assert_eq!(config, expected, "{setting}");
+        }
+    }
 
-        assert_eq!(config, CaptureConfig::default());
+    // -- the old file ---------------------------------------------------
+
+    #[test]
+    fn an_old_file_in_the_old_default_folder_gives_a_notice_naming_both() {
+        let home = scratch("notice-home");
+        let old_dir = home.join(".config/saola");
+        std::fs::create_dir_all(&old_dir).expect("temp dir");
+        // Not TOML: a notice must not depend on reading the file.
+        std::fs::write(old_dir.join("capture.toml"), [0xff, 0xfe]).expect("write");
+        let env = env(None, None, home.to_str());
+        let folder = home.join(".config/midgard");
+
+        let notice = old_file_notice(Some(&folder), &env).expect("a notice");
+        std::fs::remove_dir_all(&home).ok();
+
+        for path in [old_dir.join("capture.toml"), folder.join("config.toml")] {
+            assert!(notice.contains(&path.display().to_string()), "{notice}");
+        }
+    }
+
+    #[test]
+    fn old_files_in_two_places_give_one_notice() {
+        let root = scratch("notice-two");
+        let folder = root.join("midgard");
+        for dir in [&folder, &root.join("saola")] {
+            std::fs::create_dir_all(dir).expect("temp dir");
+            std::fs::write(dir.join("capture.toml"), "").expect("write");
+        }
+        let env = env(None, root.to_str(), None);
+
+        let notice = old_file_notice(Some(&folder), &env).expect("a notice");
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(notice.matches("capture.toml").count(), 1, "{notice}");
+    }
+
+    #[test]
+    fn no_old_file_gives_no_notice() {
+        let home = scratch("notice-none");
+        let notice = old_file_notice(Some(&home), &env(None, None, home.to_str()));
+        std::fs::remove_dir_all(&home).ok();
+        assert_eq!(notice, None);
+    }
+
+    // -- the --config-dir a spawned window gets ------------------------
+
+    #[test]
+    fn a_config_dir_is_forwarded_to_a_spawned_window() {
+        assert_eq!(
+            forwarded_args_for(Some(Path::new("/scratch"))),
+            ["--config-dir", "/scratch"]
+        );
+        assert!(forwarded_args_for(None).is_empty());
     }
 
     /// A nonsense `image-format` warns and defaults, but leaves the rest of
@@ -916,7 +945,7 @@ mod tests {
             image-format = "jpeg"
             delay = 7
         "#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert_eq!(config.image_format, ImageFormat::default());
         assert_eq!(config.delay, 7, "a bad image-format must not blank delay");
     }
@@ -924,14 +953,14 @@ mod tests {
     #[test]
     fn nonsense_video_preset_falls_back_to_default() {
         let toml = r#"video-preset = "prores""#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert_eq!(config.video_preset, VideoPreset::default());
     }
 
     #[test]
     fn nonsense_bool_falls_back_to_default() {
         let toml = r#"cursor = "sure""#;
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert!(
             config.cursor,
             "a non-boolean cursor value keeps the default"
@@ -945,7 +974,7 @@ mod tests {
             "webp-quality = 101",
             "webp-quality = -5",
         ] {
-            let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+            let config = parse(toml);
             assert_eq!(
                 config.webp_quality, DEFAULT_WEBP_QUALITY,
                 "{toml} must warn and default"
@@ -955,98 +984,56 @@ mod tests {
 
     #[test]
     fn fractional_webp_quality_falls_back_to_the_default() {
-        let config = CaptureConfig::parse("webp-quality = 82.5").expect("well-formed TOML");
+        let config = parse("webp-quality = 82.5");
         assert_eq!(config.webp_quality, DEFAULT_WEBP_QUALITY);
     }
 
     #[test]
     fn webp_quality_accepts_the_range_boundaries() {
-        assert_eq!(
-            CaptureConfig::parse("webp-quality = 1")
-                .expect("valid")
-                .webp_quality,
-            1
-        );
-        assert_eq!(
-            CaptureConfig::parse("webp-quality = 100")
-                .expect("valid")
-                .webp_quality,
-            100
-        );
+        assert_eq!(parse("webp-quality = 1").webp_quality, 1);
+        assert_eq!(parse("webp-quality = 100").webp_quality, 100);
     }
 
     #[test]
     fn negative_delay_falls_back_to_default() {
         let toml = "delay = -1";
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert_eq!(config.delay, 0);
     }
 
     #[test]
     fn fractional_delay_falls_back_to_default() {
         let toml = "delay = 1.5";
-        let config = CaptureConfig::parse(toml).expect("well-formed TOML");
+        let config = parse(toml);
         assert_eq!(config.delay, 0, "delay is whole seconds only");
     }
 
-    // -- resolve_path precedence --------------------------------------
+    // -- the folder order ----------------------------------------------
 
     #[test]
-    fn config_dir_precedence_cli_wins() {
-        let dir = config_dir_from(
-            Some(Path::new("/cli/dir")),
-            Some("/saola/dir".into()),
-            Some("/xdg/dir".into()),
-            Some("/home/jordan".into()),
+    fn config_dir_flag_wins() {
+        let env = env(Some("/midgard"), Some("/xdg"), Some("/home/u"));
+        let folder = config_folder(Some(Path::new("/cli")), env);
+        assert_eq!(folder, Some(PathBuf::from("/cli")));
+    }
+
+    #[test]
+    fn midgard_config_dir_comes_before_the_default() {
+        let env = env(Some("/midgard"), Some("/xdg"), Some("/home/u"));
+        assert_eq!(config_folder(None, env), Some(PathBuf::from("/midgard")));
+    }
+
+    #[test]
+    fn the_default_folder_is_midgard_not_saola() {
+        let xdg = env(None, Some("/xdg"), Some("/home/u"));
+        assert_eq!(config_folder(None, xdg), Some("/xdg/midgard".into()));
+        // An empty variable counts as unset.
+        let home = env(Some(""), Some(""), Some("/home/u"));
+        assert_eq!(
+            config_folder(None, home),
+            Some("/home/u/.config/midgard".into())
         );
-        assert_eq!(dir, Some(PathBuf::from("/cli/dir")));
-    }
-
-    #[test]
-    fn config_dir_precedence_saola_over_xdg_and_home() {
-        let dir = config_dir_from(
-            None,
-            Some("/saola/dir".into()),
-            Some("/xdg/dir".into()),
-            Some("/home/jordan".into()),
-        );
-        assert_eq!(dir, Some(PathBuf::from("/saola/dir")));
-    }
-
-    #[test]
-    fn config_dir_precedence_xdg_over_home() {
-        let dir = config_dir_from(
-            None,
-            None,
-            Some("/xdg/dir".into()),
-            Some("/home/jordan".into()),
-        );
-        assert_eq!(dir, Some(PathBuf::from("/xdg/dir/saola")));
-    }
-
-    #[test]
-    fn config_dir_falls_back_to_home() {
-        let dir = config_dir_from(None, None, None, Some("/home/jordan".into()));
-        assert_eq!(dir, Some(PathBuf::from("/home/jordan/.config/saola")));
-    }
-
-    #[test]
-    fn config_dir_empty_env_vars_are_treated_as_unset() {
-        // `VAR=` in a shell one-liner clears a variable, not names a
-        // directory — the XDG spec's own rule, applied uniformly.
-        let dir = config_dir_from(
-            None,
-            Some("".into()),
-            Some("".into()),
-            Some("/home/jordan".into()),
-        );
-        assert_eq!(dir, Some(PathBuf::from("/home/jordan/.config/saola")));
-    }
-
-    #[test]
-    fn config_dir_none_when_nothing_resolves() {
-        let dir = config_dir_from(None, None, None, None);
-        assert_eq!(dir, None);
+        assert_eq!(config_folder(None, env(None, None, None)), None);
     }
 
     #[test]

@@ -129,7 +129,7 @@ use crate::encode::AudioSpec;
 /// - **It is not universal**: the dominant term is *this* machine's video
 ///   path latency, which scales with frame size and encoder load.
 ///
-/// That is what `audio-offset` in `capture.toml` is for, and the Stage 13
+/// That is what `audio-offset` in `config.toml` is for, and the Stage 13
 /// handoff carries the exact re-measurement recipe.
 pub const DEFAULT_SYNC_OFFSET: f64 = 0.13;
 
@@ -184,7 +184,7 @@ pub struct PulseDevices {
     pub sinks: Vec<PulseDevice>,
 }
 
-/// `capture.toml`'s two device-override knobs, resolved.
+/// `config.toml`'s two device-override knobs, resolved.
 ///
 /// Same posture as `vaapi-device` (CLAUDE.md's Config bullet): a name that
 /// **exists** is used on its own, so the override genuinely overrides rather
@@ -248,7 +248,7 @@ impl AudioPlan {
 /// Resolve `request` against `devices` — the whole of Stage 13's device
 /// selection and its degradation rules, as one pure function.
 ///
-/// `offset` is `capture.toml`'s `audio-offset` in seconds; a zero offset
+/// `offset` is `config.toml`'s `audio-offset` in seconds; a zero offset
 /// emits **no** `-itsoffset` argument at all rather than `-itsoffset 0`, so
 /// the default command line is exactly the one Stage 11's tests already
 /// describe plus the pulse input.
@@ -331,7 +331,7 @@ fn resolve_mic(
         match devices.sources.iter().find(|source| source.name == name) {
             Some(source) => return Some(source.name.clone()),
             None => warnings.push(format!(
-                "capture.toml: audio-mic-source \"{name}\" is not a capture device this machine \
+                "config.toml: [capture] audio-mic-source \"{name}\" is not a capture device this machine \
                  has — using the default microphone instead"
             )),
         }
@@ -365,7 +365,7 @@ fn resolve_system(
         match devices.sources.iter().find(|source| source.name == name) {
             Some(source) => return Some(source.name.clone()),
             None => warnings.push(format!(
-                "capture.toml: audio-system-source \"{name}\" is not a capture device this \
+                "config.toml: [capture] audio-system-source \"{name}\" is not a capture device this \
                  machine has — using the default output's monitor instead"
             )),
         }

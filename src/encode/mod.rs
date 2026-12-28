@@ -103,7 +103,7 @@ pub const RAWVIDEO_TIMEBASE_HZ: &str = "1000";
 
 /// Which of the three shipped encode recipes a recording uses.
 ///
-/// A thin wrapper over [`VideoPreset`] (the `capture.toml`/`--preset`
+/// A thin wrapper over [`VideoPreset`] (the `config.toml`/`--preset`
 /// vocabulary) rather than the same type, because the two answer different
 /// questions: `VideoPreset` is *what the user asked for*, `EncodePreset` is
 /// *what this module knows how to build a command line for*. They happen to
@@ -838,7 +838,7 @@ impl fmt::Display for EncodeError {
                     write!(
                         f,
                         "no render node can encode {preset} (tried {}) — check `vainfo` for an \
-                         encode entrypoint, set `vaapi-device` in capture.toml if the right node \
+                         encode entrypoint, set `vaapi-device` under [capture] in config.toml if the right node \
                          is being skipped, or use `--preset av1`, which encodes in software",
                         names.join(", ")
                     )

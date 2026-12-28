@@ -58,13 +58,46 @@ Skuggsja does not read the old names, and it does not move or remove anything. D
 
 6. Start the new daemon with `skuggsja daemon`, or log in again.
 
-These stay the same: `~/.config/saola/capture.toml` and its settings, `$SAOLA_CONFIG_DIR`, the capture history in `~/.local/share/saola/capture`, your saved files, the D-Bus names, and the layer-shell namespaces (`saola-capture`, `saola-capture-overlay` and `saola-capture-countdown`).
+The settings have since moved. See "Moving from capture.toml" below.
+
+These stay the same: the capture history in `~/.local/share/saola/capture`, your saved files, the D-Bus names, and the layer-shell namespaces (`saola-capture`, `saola-capture-overlay` and `saola-capture-countdown`).
 
 ## Configure
 
-Make a file at `~/.config/saola/capture.toml`.
+All Midgard apps share one settings file, `~/.config/midgard/config.toml`. The settings of Skuggsja are in its `[capture]` table. Make the file or add the table:
 
-Each item below has a default value. A bad value prints a message. Skuggsja then uses the default value.
+```toml
+[capture]
+image-format = "webp"
+delay = 0
+```
+
+Each item below has a default value. A bad value prints a message. Skuggsja then uses the default value for that item only. If the file is not valid TOML, Skuggsja prints a message, uses all the default values, and starts. Skuggsja reads the file when it starts, and never writes to it.
+
+### Where Skuggsja looks
+
+Skuggsja uses the first of these folders that is set:
+
+1. The folder that `--config-dir` names.
+2. The folder that `$MIDGARD_CONFIG_DIR` names.
+3. `$XDG_CONFIG_HOME/midgard`, or `~/.config/midgard`.
+
+If that folder has no `config.toml`, Skuggsja reads `midgard/config.toml` in `$XDG_CONFIG_DIRS` (default: `/etc/xdg`).
+
+`--config-dir` applies to the command and to the windows that process opens. `skuggsja open` asks the daemon to open the window, so the window then uses the daemon's folder. Use `skuggsja window --config-dir <dir>` instead.
+
+### Moving from capture.toml
+
+Up to version 0.1.0-dev.2 the settings were in `~/.config/saola/capture.toml`. Skuggsja does not read or convert that file, and no longer reads `$SAOLA_CONFIG_DIR`. If the file is there, Skuggsja prints a notice. Move the settings by hand, once:
+
+1. Open `~/.config/midgard/config.toml`. Make it if it is not there.
+2. Add a `[capture]` line, and copy the lines of `capture.toml` below it. The names and values do not change.
+3. Delete or rename `capture.toml`. This stops the notice.
+4. If you set `$SAOLA_CONFIG_DIR` for this app, set `$MIDGARD_CONFIG_DIR` in its place.
+
+### Settings
+
+The lines below all go in the `[capture]` table.
 
 `save-dir` is the save folder for images. Default: the Captures folder.
 
