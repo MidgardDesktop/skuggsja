@@ -660,6 +660,16 @@ fn build_thumbnail(item: &HistoryItem) -> Option<image::Handle> {
     ))
 }
 
+/// The style of a row's empty thumbnail tile. The color is copied out before
+/// the closure, which must not borrow the theme (the tile is `'static`).
+fn placeholder_style(theme: &Theme) -> impl Fn(&iced::Theme) -> container::Style {
+    let background = theme.ground(Chrome::Window).surface.base.into_iced();
+    move |_| container::Style {
+        background: Some(iced::Background::Color(background)),
+        ..container::Style::default()
+    }
+}
+
 fn row_view<'a>(
     theme: &Theme,
     row_state: &'a Row,
@@ -677,24 +687,12 @@ fn row_view<'a>(
         None => {
             // A recording (no decoded thumbnail — see `build_thumbnail`), or
             // a screenshot whose file could not be decoded for some reason.
-            // A plain ivory tile, matching `modules::toast`'s own posture
-            // for content with no free thumbnail (that module's own doc
-            // comment: "this crate still has no `src/icons.rs`").
-            //
-            // The color is extracted to a plain `Copy` value *before* the
-            // closure, not captured as `theme` itself — the closure must be
-            // `'static` (this whole tile is `Element<'static, _>`) and
-            // `theme` here is only `&'_ Theme`, the same reason
-            // `modules::overlay::SelectionPainter` holds bare `Color`s rather
-            // than a borrowed theme.
-            let paper = theme.ground(Chrome::Window).surface.base.into_iced();
+            // An empty tile in the window's own background color, matching
+            // `modules::toast`'s posture for content with no free thumbnail.
             container(Space::new())
                 .width(Length::Fixed(THUMBNAIL_MAX_DIM as f32))
                 .height(Length::Fixed((THUMBNAIL_MAX_DIM as f32) * 0.7))
-                .style(move |_: &iced::Theme| container::Style {
-                    background: Some(iced::Background::Color(paper)),
-                    ..container::Style::default()
-                })
+                .style(placeholder_style(theme))
                 .into()
         }
     };
@@ -874,6 +872,20 @@ mod tests {
     }
 
     // -- merge_items ---------------------------------------------------
+
+    #[test]
+    fn the_empty_thumbnail_takes_the_window_color_in_every_theme() {
+        for (name, theme) in crate::modules::every_theme() {
+            let style = placeholder_style(&theme)(&iced::Theme::Light);
+            let base = theme.ground(Chrome::Window).surface.base.into_iced();
+            assert_eq!(
+                style.background,
+                Some(iced::Background::Color(base)),
+                "{name}"
+            );
+            assert_eq!(style.border.radius, 0.0.into(), "{name}");
+        }
+    }
 
     #[test]
     fn merge_sorts_newest_first_across_both_kinds() {

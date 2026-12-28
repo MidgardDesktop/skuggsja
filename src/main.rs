@@ -552,8 +552,8 @@ fn run_daemon() -> ExitCode {
 /// walked for both surfaces this stage adds. Ten items, in order:
 ///
 /// **The flash** (`modules::flash`):
-/// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's `control.rest`
-///    (ivory) at a fading opacity, which is the point: a camera flash reads as a wash of
+/// 1. Ink or ivory? Neither, exactly — it *is* the shell ground's lighter color
+///    (ivory in Classic) at a fading opacity, which is the point: a camera flash reads as a wash of
 ///    light, not a shell-chrome surface.
 /// 2. Terracotta element? None, and correctly so — the flash has zero
 ///    interactive elements to accent.

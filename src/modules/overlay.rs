@@ -56,27 +56,13 @@
 //! language): derive from tokens that exist, spell the derivation out, and
 //! name a genuine gap rather than quietly hardcoding.
 //!
-//! **Present, used verbatim** (from `Chrome::Shell`'s ground and the theme's geometry):
-//! `scrim.capture` (the 62% ink dimming outside the selection, §2),
-//! `radius.selection` (6 px, §4), `interaction.active` (the dashed edge and the
-//! handles), `stroke.window_border` (2 px — the style guide's own "window
-//! decoration is a 2px border and nothing else", reused here as the
-//! selection edge's stroke width: it is the system's one *thin decorative
-//! line* thickness), `container::popover` (the floating toolbar's opaque-ink
-//! 30 px card with the popover shadow — §6's popover is exactly the
-//! "floating panel of controls" this needs), `container::bar_pill` (the
-//! readout's solid ink pill), `button::rest` (§6's at-rest ivory pill,
-//! including its `Status::Disabled` arm — see [`toolbar`]),
-//! `sizes.shell_edge_gap` (the toolbar's distance from the screen edge).
-//!
-//! **Three former gaps, upstreamed and adopted at v0.15.0 (2026-09-06)**:
-//! `sizes.handle_radius` (the drag handle dot's radius — was the local
-//! `HANDLE_RADIUS` this module minted for §7's undimensioned "round
-//! terracotta handles"), `sizes.selection_dash_fill`/`selection_dash_gap`
-//! (the dashed edge's `[on, off]` pattern — was the local `DASH_SEGMENTS`),
-//! and `sizes.readout_width` (the size-readout pill's fixed width — was the
-//! local `READOUT_WIDTH`). All three values are unchanged from what this
-//! module already used.
+//! The scrim, the dashed edge and the handles are `libmidgard`'s
+//! `canvas::SelectionChrome` on `Chrome::Shell`'s ground: `scrim.capture`,
+//! `interaction.active`, `radius.selection`, `stroke.window_border`,
+//! `sizes.handle_radius` and the `sizes.selection_dash_*` pattern. The rest
+//! is `container::popover` (the floating toolbar), `container::bar_pill` (the
+//! readout), `button::rest` (including its `Status::Disabled` arm, see
+//! [`toolbar`]), `sizes.readout_width` and `sizes.shell_edge_gap`.
 //!
 //! **Not gaps — interaction constants, which are deliberately not theme
 //! tokens**: [`HANDLE_HIT_RADIUS_RATIO`], [`EDGE_SNAP_DISTANCE`] and
@@ -92,6 +78,7 @@ use std::fmt;
 
 use iced::widget::{button, canvas, container, image, mouse_area, row, text, Stack};
 use iced::{keyboard, mouse, Element, Length, Padding, Point, Rectangle, Size};
+use midgard::canvas::{ScrimKind, SelectionChrome};
 use midgard::theme::TypeRole;
 use midgard::{Chrome, ColorExt, Theme};
 
@@ -866,16 +853,8 @@ impl Overlay {
         let painter = canvas(SelectionPainter {
             selection: self.selection,
             bounds: self.bounds,
-            scrim: theme.ground(Chrome::Shell).scrim.capture.into_iced(),
-            accent: theme.ground(Chrome::Shell).interaction.active.into_iced(),
-            radius: theme.geometry.radius.selection,
-            edge_width: theme.geometry.stroke.window_border,
-            handle_radius: theme.sizes.handle_radius,
+            chrome: selection_chrome(theme),
             hit_radius: self.hit_radius,
-            dash_segments: [
-                theme.sizes.selection_dash_fill,
-                theme.sizes.selection_dash_gap,
-            ],
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1101,27 +1080,21 @@ pub fn message_from_event(event: &iced::Event, captured: bool) -> Option<Message
 // Painting
 // ---------------------------------------------------------------------
 
+/// What the selection is drawn with: the theme's capture scrim, accent edge
+/// and handles, and its selection radius (0 where the theme is square).
+fn selection_chrome(theme: &Theme) -> SelectionChrome {
+    SelectionChrome::new(theme, Chrome::Shell, ScrimKind::Capture)
+}
+
 /// The scrim, the dashed selection edge and the eight handles, drawn on a
-/// `canvas` because none of the three is expressible as a widget:
-/// `scrim.capture` has to be painted as four bands *around* an
-/// arbitrary rectangle (a container can't have a hole), the edge is dashed
-/// (no iced border style is), and the handles sit half outside the
-/// rectangle they belong to.
-///
-/// Every field is a plain `Copy` value rather than a `&Theme`, so the
-/// program is `'static` and `view` can return `Element<'static, _>`.
+/// `canvas` by `libmidgard`'s [`SelectionChrome`]. It holds `Copy` values
+/// rather than a `&Theme`, so the program is `'static` and `view` can return
+/// `Element<'static, _>`.
 struct SelectionPainter {
     selection: Option<Rect>,
     bounds: Rect,
-    scrim: iced::Color,
-    accent: iced::Color,
-    radius: f32,
-    edge_width: f32,
-    handle_radius: f32,
+    chrome: SelectionChrome,
     hit_radius: f32,
-    /// The dashed edge's `[on, off]` pattern —
-    /// `[sizes.selection_dash_fill, sizes.selection_dash_gap]`.
-    dash_segments: [f32; 2],
 }
 
 impl canvas::Program<Message> for SelectionPainter {
@@ -1137,59 +1110,20 @@ impl canvas::Program<Message> for SelectionPainter {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
 
-        let Some(rect) = self.selection else {
+        let outer = Rectangle::with_size(bounds.size());
+        match self.selection {
             // Nothing selected yet: the whole output dims, which is what
             // says "you are in capture mode" before the first drag.
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.scrim);
-            return vec![frame.into_geometry()];
-        };
-
-        // Four scrim bands around the selection, so the frozen frame shows
-        // through the selection at full strength. Sizes are `max(0.0)` — a
-        // selection flush against an edge produces a zero-height band, and a
-        // negative one would be a silent painting bug.
-        let (width, height) = (bounds.width, bounds.height);
-        let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
-        let band = |frame: &mut canvas::Frame, x: f32, y: f32, w: f32, h: f32| {
-            if w > 0.0 && h > 0.0 {
-                frame.fill_rectangle(Point::new(x, y), Size::new(w, h), self.scrim);
+            None => self.chrome.fill_scrim(&mut frame, outer),
+            Some(rect) => {
+                let hole = Rectangle::new(
+                    Point::new(rect.x, rect.y),
+                    Size::new(rect.width, rect.height),
+                );
+                self.chrome.fill_scrim_around(&mut frame, outer, hole);
+                self.chrome.stroke_dashed_edge(&mut frame, hole);
+                self.chrome.fill_handles(&mut frame, hole);
             }
-        };
-        band(&mut frame, 0.0, 0.0, width, top);
-        band(&mut frame, 0.0, bottom, width, (height - bottom).max(0.0));
-        band(&mut frame, 0.0, top, left, (bottom - top).max(0.0));
-        band(
-            &mut frame,
-            right,
-            top,
-            (width - right).max(0.0),
-            (bottom - top).max(0.0),
-        );
-
-        let outline = canvas::Path::rounded_rectangle(
-            Point::new(left, top),
-            Size::new(rect.width, rect.height),
-            self.radius.into(),
-        );
-        frame.stroke(
-            &outline,
-            canvas::Stroke {
-                style: canvas::Style::Solid(self.accent),
-                width: self.edge_width,
-                line_cap: canvas::LineCap::Butt,
-                line_join: canvas::LineJoin::Round,
-                line_dash: canvas::LineDash {
-                    segments: &self.dash_segments,
-                    offset: 0,
-                },
-            },
-        );
-
-        for handle in Handle::ALL {
-            frame.fill(
-                &canvas::Path::circle(handle.center(rect), self.handle_radius),
-                self.accent,
-            );
         }
 
         vec![frame.into_geometry()]
@@ -1277,6 +1211,34 @@ mod tests {
     }
 
     // -- Rect ------------------------------------------------------------
+
+    #[test]
+    fn the_selection_is_drawn_from_every_theme() {
+        for (name, theme) in crate::modules::every_theme() {
+            let ground = theme.ground(Chrome::Shell);
+            let chrome = selection_chrome(&theme);
+            assert_eq!(chrome.scrim, ground.scrim.capture.into_iced(), "{name}");
+            assert_eq!(
+                chrome.accent,
+                ground.interaction.active.into_iced(),
+                "{name}"
+            );
+            let radius = if name.starts_with("Index") { 0.0 } else { 6.0 };
+            assert_eq!(chrome.radius, radius, "{name}");
+        }
+    }
+
+    /// The library draws the handles and this module hit-tests them, so the
+    /// two have to agree on where they are.
+    #[test]
+    fn handles_are_drawn_where_they_are_hit_tested() {
+        let rect = Rect::new(100.0, 50.0, 300.0, 200.0);
+        let drawn = midgard::canvas::handle_centers(Rectangle::new(
+            Point::new(rect.x, rect.y),
+            Size::new(rect.width, rect.height),
+        ));
+        assert_eq!(drawn, Handle::ALL.map(|handle| handle.center(rect)));
+    }
 
     #[test]
     fn from_corners_normalizes_every_drag_direction() {

@@ -15,6 +15,16 @@ window, history library, annotation editor), and **CLI verbs** (`shot`,
 architecture, dependencies, or conventions updates this file in the same
 stage and says so in its handoff. A stale AGENTS.md is a bug.
 
+> **2026-12-28, issue #15**: colors and shapes come from the theme in full.
+> The region overlay draws with `midgard::canvas::SelectionChrome` (capture
+> scrim, `interaction.active`, `radius.selection`), and the editor canvas uses
+> the same type with the `Canvas` scrim. The annotation choices are `Accent`
+> (`interaction.active`, with `on_active` for the number on a step badge),
+> `Dark` and `Light` (the darker and the lighter of the window ground's
+> `text.primary` and `surface.base`). The capture flash is the lighter of the
+> shell ground's two, from the same `modules::dark_and_light`. A change to how something is drawn is
+> tested against `modules::every_theme()`: Classic and Index, light and dark.
+>
 > **2026-12-28, issue #14**: the design system is now the `libmidgard` crate
 > (import name `midgard`), pinned to the tag `libmidgard-v2.6.0`, in place of
 > `saola-theme` 0.15.0. Both processes draw its fixed Classic theme in light
