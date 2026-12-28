@@ -1153,7 +1153,7 @@ impl canvas::Program<Message> for SelectionPainter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::capture::LogicalRect;
 
@@ -1204,6 +1204,21 @@ mod tests {
             None,
             &theme(),
         )
+    }
+
+    /// An overlay with a rectangle dragged out, for the daemon's own tests.
+    pub(crate) fn overlay_with_selection(theme: &Theme) -> Overlay {
+        let mut overlay = Overlay::new(
+            FrozenFrame::new(image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255])),
+            output_at(0, 0),
+            None,
+            theme,
+        );
+        overlay.update(Message::CursorMoved(point(100.0, 100.0)));
+        overlay.update(Message::Pressed);
+        overlay.update(Message::CursorMoved(point(400.0, 300.0)));
+        overlay.update(Message::Released);
+        overlay
     }
 
     fn point(x: f32, y: f32) -> Point {

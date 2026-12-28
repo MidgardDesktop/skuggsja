@@ -67,6 +67,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -81,6 +82,7 @@ use iced_layershell::reexport::{
 };
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
+use midgard::live::{AppearanceEvent, WatchOptions};
 use midgard::{Chrome, Theme};
 
 use cli::{Cli, Command};
@@ -92,7 +94,7 @@ fn main() -> ExitCode {
     config::remember_cli_dir(cli.config_dir.as_deref());
 
     match cli.command {
-        Command::Daemon => run_daemon(),
+        Command::Daemon => run_daemon(cli.config_dir.as_deref()),
         Command::Window { action } => run_window(cli.config_dir.as_deref(), action.as_ref()),
         Command::Shot(args) => report(run_shot(cli.config_dir.as_deref(), args)),
         Command::Record(args) => report(run_record(cli.config_dir.as_deref(), args)),
@@ -483,17 +485,19 @@ fn run_window(config_dir: Option<&Path>, action: Option<&cli::WindowAction>) -> 
 // spawn the first ones (flash/toast/overlay) on demand.
 // ---------------------------------------------------------------------
 
-fn run_daemon() -> ExitCode {
-    // Built here only so `default_font` (below) can be computed from it
-    // before the `daemon(..)` builder call; `Daemon::boot` builds its own
-    // from the same function, so the two cannot differ.
-    let theme = modules::classic_theme();
+fn run_daemon(config_dir: Option<&Path>) -> ExitCode {
+    let watch = modules::watch_options(config_dir);
+    // Read before iced starts, because the settings portal may take up to
+    // 250 ms. iced fixes its default font here; every text sets its own font
+    // from the theme of the moment, so a later change of font still shows.
+    let theme = midgard::live::initial_with(&watch);
     let default_font = midgard::convert::ui_font(&theme);
+    let boot = move || Daemon::boot(Arc::clone(&theme), watch.clone());
 
     // `"saola-capture"` is the app-wide layer-shell namespace, not the
     // program's name. The Midgard naming rule has not settled namespaces yet,
     // so this one and the two per-surface ones below keep their old form.
-    let result = daemon(Daemon::boot, "saola-capture", Daemon::update, Daemon::view)
+    let result = daemon(boot, "saola-capture", Daemon::update, Daemon::view)
         .subscription(Daemon::subscription)
         .theme(Daemon::theme)
         // Transparent app-wide background — see `Daemon::style`'s doc
@@ -687,10 +691,13 @@ enum SurfaceRole {
 #[derive(Debug, Default)]
 struct Daemon {
     windows: HashMap<window::Id, SurfaceRole>,
-    /// The theme every daemon surface draws with. The derived `Default`
-    /// gives the library's own default here, Index, so [`Daemon::boot`] sets
-    /// it to [`modules::classic_theme`].
-    theme: Theme,
+    /// The theme every daemon surface draws with. [`Daemon::boot`] gets the
+    /// one chosen in `theme.toml`, and `Message::Appearance` replaces it.
+    theme: Arc<Theme>,
+    /// The same theme, for the tray icon.
+    tray_theme: modules::SharedTheme,
+    /// Where this process's theme watcher looks.
+    watch: WatchOptions,
     flash: modules::flash::Flash,
     toasts: modules::toast::ToastStack,
     /// The toast surface's Id, while one is mapped.
@@ -767,11 +774,13 @@ impl Daemon {
     /// It's click-through and fully transparent at rest
     /// (`flash_surface_settings`), so a surface that outlives every
     /// individual flash costs nothing between screenshots.
-    fn boot() -> (Self, Task<Message>) {
+    fn boot(theme: Arc<Theme>, watch: WatchOptions) -> (Self, Task<Message>) {
         let mut daemon = Self {
-            theme: modules::classic_theme(),
+            watch,
             ..Self::default()
         };
+        daemon.tray_theme.set(Arc::clone(&theme));
+        daemon.theme = theme;
         let (_id, task) = daemon.spawn_surface(SurfaceRole::Flash, flash_surface_settings());
         (daemon, task)
     }
@@ -915,6 +924,10 @@ impl Daemon {
                 }
             }
             Message::Overlay(message) => self.update_overlay(message),
+            Message::Appearance(event) => {
+                self.follow_appearance(event);
+                Task::none()
+            }
             // The macro-injected layer-shell control variants (see
             // `Message`'s doc comment) never reach here — this is the
             // same catch-all `saola-panel::main::Panel::update` ends with,
@@ -979,7 +992,8 @@ impl Daemon {
     fn subscription(&self) -> Subscription<Message> {
         let now = Instant::now();
         Subscription::batch([
-            Subscription::run(dbus_worker_stream),
+            Subscription::run_with(self.tray_theme.clone(), dbus_worker_stream),
+            midgard::live::subscription_with(self.watch.clone()).map(Message::Appearance),
             Subscription::run(shutdown_signal_stream),
             self.flash
                 .subscription(now, modules::flash::fade(&self.theme))
@@ -1105,6 +1119,18 @@ impl Daemon {
             }
             // Already mapped at the right size.
             _ => Task::none(),
+        }
+    }
+
+    /// Take a report of the theme watcher. Every surface reads `self.theme`
+    /// in `view`, so the next frame is restyled and nothing is mapped or
+    /// unmapped. Surface sizes and margins come from `theme.sizes`, which is
+    /// the same in every theme, so no surface has to be made again.
+    ///
+    /// Nothing here reaches the recorder, so a recording is not disturbed.
+    fn follow_appearance(&mut self, event: AppearanceEvent) {
+        if modules::follow_appearance(&mut self.theme, event) {
+            self.tray_theme.set(Arc::clone(&self.theme));
         }
     }
 
@@ -1504,6 +1530,9 @@ enum Message {
     /// Wraps [`modules::toast::Message`] — the stack's tick, hover and
     /// click messages.
     Toast(modules::toast::Message),
+    /// The theme watcher's report: `theme.toml` or the system's light or dark
+    /// setting changed.
+    Appearance(AppearanceEvent),
     /// An interactive `shot --region` wants a rectangle —
     /// `dbus.rs`'s [`dbus::DaemonEvent::BeginRegion`], forwarded through
     /// `dbus_worker_stream`. Maps the overlay (`Daemon::begin_region`).
@@ -1651,8 +1680,9 @@ impl ShutdownReason {
 /// `Screenshot` call sends into `sender` as the matching `Message` variant.
 /// If `sender.send(..)` ever fails (the iced runtime shut down), the loop
 /// simply stops — there's nothing further to forward to.
-fn dbus_worker_stream() -> impl Stream<Item = Message> {
-    iced::stream::channel(8, async |mut sender: mpsc::Sender<Message>| {
+fn dbus_worker_stream(theme: &modules::SharedTheme) -> impl Stream<Item = Message> {
+    let theme = theme.clone();
+    iced::stream::channel(8, async move |mut sender: mpsc::Sender<Message>| {
         let connection = match zbus::Connection::session().await {
             Ok(connection) => connection,
             Err(err) => {
@@ -1672,7 +1702,7 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
         // up method calls.
         let (events_tx, mut events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
 
-        match dbus::serve(&connection, events_tx).await {
+        match dbus::serve(&connection, events_tx, theme).await {
             Ok(dbus::ServeOutcome::Serving) => {
                 while let Some(event) = events_rx.next().await {
                     let message = match event {
@@ -1784,11 +1814,72 @@ fn shutdown_signal_stream() -> impl Stream<Item = Message> {
 mod tests {
     use super::*;
 
+    fn boot(theme: Theme) -> Daemon {
+        Daemon::boot(Arc::new(theme), modules::watch_options(None)).0
+    }
+
+    fn changed(daemon: &mut Daemon, theme: Theme) {
+        let event = AppearanceEvent::Changed(Arc::new(theme));
+        let _ = daemon.update(Message::Appearance(event));
+    }
+
     #[test]
-    fn the_daemon_boots_with_the_classic_theme() {
-        let (daemon, _task) = Daemon::boot();
-        // The id first: a whole `Theme` is far too long to read in a failure.
-        assert_eq!(daemon.theme.id, "classic");
-        assert!(daemon.theme == modules::classic_theme());
+    fn the_daemon_boots_with_the_theme_it_is_given() {
+        for (name, theme) in modules::every_theme() {
+            let daemon = boot(theme.clone());
+            assert!(*daemon.theme == theme, "{name}");
+            assert!(*daemon.tray_theme.get() == theme, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_changed_theme_replaces_the_daemons_theme() {
+        let mut daemon = boot(modules::classic_theme());
+        for (name, theme) in modules::every_theme() {
+            changed(&mut daemon, theme.clone());
+            assert!(*daemon.theme == theme, "{name}");
+            assert!(*daemon.tray_theme.get() == theme, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_theme_keeps_the_daemons_theme() {
+        let mut daemon = boot(modules::classic_theme());
+        let _ = daemon.update(Message::Appearance(modules::rejected_event()));
+        assert!(*daemon.theme == modules::classic_theme());
+        assert!(*daemon.tray_theme.get() == modules::classic_theme());
+    }
+
+    #[test]
+    fn a_changed_theme_keeps_the_overlay_and_its_selection() {
+        let mut daemon = boot(modules::classic_theme());
+        let (reply, _answer) = mpsc::channel(1);
+        daemon.overlay = Some(modules::overlay::tests::overlay_with_selection(
+            &daemon.theme,
+        ));
+        daemon.overlay_reply = Some(reply);
+        let selection = daemon.overlay.as_ref().and_then(|o| o.selection());
+        assert!(selection.is_some());
+
+        for (name, theme) in modules::every_theme() {
+            changed(&mut daemon, theme);
+            let now = daemon.overlay.as_ref().and_then(|o| o.selection());
+            assert_eq!(now, selection, "{name}");
+            assert!(daemon.overlay_reply.is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_changed_theme_keeps_the_toasts() {
+        let mut daemon = boot(modules::classic_theme());
+        let _ = daemon.update(Message::Warning {
+            title: "title".to_string(),
+            body: "body".to_string(),
+        });
+        for (name, theme) in modules::every_theme() {
+            changed(&mut daemon, theme);
+            assert_eq!(daemon.toasts.len(), 1, "{name}");
+            assert!(daemon.toast_surface.is_some(), "{name}");
+        }
     }
 }

@@ -28,12 +28,13 @@ iced_layershell = "0.19"
 # The Midgard design system: theme, tokens and iced styles. The package is
 # `libmidgard`, its import name is `midgard`. `tag` and `version` must move together
 # (cargo errors if they disagree). Pinned to `libmidgard-v2.6.0`; it was called
-# `saola-theme` up to 0.x. Its `live` feature (following theme changes while running)
-# is off: both processes draw the fixed Classic theme, see `modules::classic_theme`.
+# `saola-theme` up to 0.x. Its `live` feature is on: both processes follow `theme.toml`
+# and the system's light or dark setting while they run (see `modules::watch_options`).
+# It adds `inotify` to the tree, and uses the zbus and tokio already here.
 # The iced features above cover what it asks for: `svg`, `canvas` and `advanced` by
 # name, and `image` includes its `image-without-codecs`. Never `branch = "main"`; see
 # AGENTS.md, Design language.
-libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
+libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0", features = ["live"] }
 # The shared Midgard settings file: this app reads the `[capture]` table of
 # `config.toml` with it. Same repository and tag as `libmidgard`; the two move together.
 # Default features only: `write` stays off (this app never writes the file) and so does

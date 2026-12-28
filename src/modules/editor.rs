@@ -445,8 +445,9 @@ impl AnnotationColor {
 
 /// The theme colors a [`Shape`] can be painted in, copied from the theme's
 /// window ground once when a file loads ([`EditorState::load`]). An open
-/// document keeps them, so a color already placed never changes under the
-/// user. Every pure function below this line ([`compose`], every `paint_*`)
+/// document keeps them, and its text font and sizes, so what is already placed
+/// never changes under the user, also when the theme changes. The controls
+/// around the canvas follow the theme. Every pure function below this line ([`compose`], every `paint_*`)
 /// takes a `ColorPalette`, never a `Theme`, which is what lets their tests
 /// build a synthetic palette and assert exact output bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2328,6 +2329,9 @@ pub struct EditorState {
     /// Sans"), resolved once at load — [`raster_text`]'s `family` argument
     /// for every Text/Step annotation this session composes.
     text_font_family: String,
+    /// The same family as the canvas draws it, kept beside it so that the
+    /// picture on screen and the saved one agree after a theme change.
+    text_font: iced::Font,
     text_sizes: TextSizeScale,
     webp_quality: u8,
     /// The export panel's format picker (PLAN.md Stage 15's "format
@@ -2377,6 +2381,7 @@ impl EditorState {
             path: path.to_path_buf(),
             palette: ColorPalette::from_theme(theme),
             text_font_family: theme.typography.families.ui.clone(),
+            text_font: midgard::convert::ui_font(theme),
             text_sizes,
             webp_quality,
             export_format: default_format,
@@ -2396,6 +2401,11 @@ impl EditorState {
     /// header.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn annotations(&self) -> &[Annotation] {
+        self.model.annotations()
     }
 
     fn refresh_display_handle(&mut self) {
@@ -2751,7 +2761,7 @@ impl EditorState {
             interaction: self.model.interaction_snapshot(),
             palette: self.palette,
             chrome: canvas_chrome(theme),
-            text_font: midgard::convert::ui_font(theme),
+            text_font: self.text_font,
             last_pointer: self.model.pointer,
         })
         .width(Length::Fill)

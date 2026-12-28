@@ -823,8 +823,30 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// The system `config.toml` in `$XDG_CONFIG_DIRS` is read in place of a
+    /// missing one, so the check runs in a second test process whose
+    /// `$XDG_CONFIG_DIRS` is an empty folder.
     #[test]
     fn a_missing_file_gives_the_defaults_silently() {
+        const CHILD: &str = "SKUGGSJA_TEST_WITHOUT_SYSTEM_CONFIG";
+        if std::env::var_os(CHILD).is_none() {
+            let empty = scratch("no-system-file");
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "config::tests::a_missing_file_gives_the_defaults_silently",
+                    ])
+                    .env(CHILD, "1")
+                    .env("XDG_CONFIG_DIRS", &empty)
+                    .output()
+                    .expect("run the test again");
+            std::fs::remove_dir_all(&empty).ok();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{report}");
+            assert!(report.contains("1 passed"), "{report}");
+            return;
+        }
         let dir = scratch("missing");
         let (config, warnings) = CaptureConfig::load_from(&Config::in_dir(&dir));
         std::fs::remove_dir_all(&dir).ok();

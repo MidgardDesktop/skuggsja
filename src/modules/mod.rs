@@ -39,17 +39,74 @@ pub mod recorder;
 pub mod toast;
 pub mod tray;
 
-use midgard::theme::{Color, Mode};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use midgard::live::{AppearanceEvent, WatchOptions};
+use midgard::theme::Color;
 use midgard::{Chrome, Theme};
 
-/// The one theme both processes draw with: Classic in light mode, which is a
-/// dark ground for shell chrome (`Chrome::Shell`) and an ivory one for windows
-/// (`Chrome::Window`).
+/// Where a process reads `theme.toml`: `--config-dir` (`config_dir`) when it
+/// was given, else the Midgard config folder. The settings portal is asked for
+/// the system's light or dark setting.
+pub(crate) fn watch_options(config_dir: Option<&Path>) -> WatchOptions {
+    WatchOptions {
+        config_dir: config_dir.map(Path::to_path_buf),
+        portal: true,
+    }
+}
+
+/// Fold one report of the theme watcher into the theme a process draws with.
+/// Both processes go through here, each with its own watcher.
 ///
-/// Always call this, never `Theme::default()`: the library's default is Index,
-/// a different look.
-pub fn classic_theme() -> Theme {
-    Theme::classic(Mode::Light)
+/// Returns `true` when `theme` is now a different one. A theme that cannot be
+/// loaded keeps the current one and costs one line on stderr.
+pub(crate) fn follow_appearance(theme: &mut Arc<Theme>, event: AppearanceEvent) -> bool {
+    match event {
+        // The watcher's first report usually repeats the theme the process
+        // started with.
+        AppearanceEvent::Changed(new) if new == *theme => false,
+        AppearanceEvent::Changed(new) => {
+            *theme = new;
+            true
+        }
+        AppearanceEvent::Rejected { error, kept: _ } => {
+            eprintln!("skuggsja: theme: {error} \u{2014} keeping the current look");
+            false
+        }
+    }
+}
+
+/// The daemon's theme, for the code that draws outside its event loop: the
+/// tray icon is drawn on request by the D-Bus service. The daemon writes it
+/// each time its theme changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedTheme(Arc<Mutex<Arc<Theme>>>);
+
+impl SharedTheme {
+    pub(crate) fn set(&self, theme: Arc<Theme>) {
+        // A poisoned lock still holds a whole `Arc`, so it is safe to use.
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = theme;
+    }
+
+    pub(crate) fn get(&self) -> Arc<Theme> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// iced keys a subscription on a hash of its data. Two handles to the same
+/// theme are the same subscription, whatever the theme in it is.
+impl std::hash::Hash for SharedTheme {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+/// Classic in light mode, a theme with known colors for tests: a dark ground
+/// for shell chrome and an ivory one for windows.
+#[cfg(test)]
+pub(crate) fn classic_theme() -> Theme {
+    Theme::classic(midgard::theme::Mode::Light)
 }
 
 /// The darker and the lighter of a ground's text and background colors, in
@@ -66,10 +123,33 @@ pub(crate) fn dark_and_light(theme: &Theme, chrome: Chrome) -> (Color, Color) {
     }
 }
 
+/// What the watcher reports for a `theme.toml` it cannot use, made by the
+/// loader itself.
+#[cfg(test)]
+pub(crate) fn rejected_event() -> AppearanceEvent {
+    let dir = std::env::temp_dir().join(format!(
+        "skuggsja-broken-theme-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    std::fs::write(dir.join("theme.toml"), "not [[[ toml").expect("write");
+    let loaded = midgard::live::current(&WatchOptions {
+        config_dir: Some(dir.clone()),
+        portal: false,
+    });
+    std::fs::remove_dir_all(&dir).ok();
+    AppearanceEvent::Rejected {
+        error: Arc::new(loaded.error.expect("a broken file is an error")),
+        kept: Arc::new(loaded.theme),
+    }
+}
+
 /// The themes a change to how something is drawn is tested against: both
 /// built-in themes in both modes, so that nothing quietly assumes Classic.
 #[cfg(test)]
 pub(crate) fn every_theme() -> [(&'static str, Theme); 4] {
+    use midgard::theme::Mode;
     [
         ("Classic light", Theme::classic(Mode::Light)),
         ("Classic dark", Theme::classic(Mode::Dark)),
@@ -81,6 +161,50 @@ pub(crate) fn every_theme() -> [(&'static str, Theme); 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changed(theme: Theme) -> AppearanceEvent {
+        AppearanceEvent::Changed(Arc::new(theme))
+    }
+
+    #[test]
+    fn a_changed_theme_replaces_the_current_one() {
+        let mut theme = Arc::new(classic_theme());
+        for (name, next) in every_theme().into_iter().skip(1) {
+            assert!(
+                follow_appearance(&mut theme, changed(next.clone())),
+                "{name}"
+            );
+            assert!(*theme == next, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_theme_again_is_no_change() {
+        let mut theme = Arc::new(classic_theme());
+        assert!(!follow_appearance(&mut theme, changed(classic_theme())));
+    }
+
+    #[test]
+    fn a_rejected_theme_keeps_the_current_one() {
+        let mut theme = Arc::new(classic_theme());
+        assert!(!follow_appearance(&mut theme, rejected_event()));
+        assert!(*theme == classic_theme());
+    }
+
+    #[test]
+    fn the_config_dir_decides_where_the_theme_is_read() {
+        let options = watch_options(Some(Path::new("/scratch")));
+        assert_eq!(options.config_dir.as_deref(), Some(Path::new("/scratch")));
+        assert!(options.portal);
+        assert_eq!(watch_options(None).config_dir, None);
+    }
+
+    #[test]
+    fn a_shared_theme_hands_out_the_last_one_set() {
+        let shared = SharedTheme::default();
+        shared.clone().set(Arc::new(classic_theme()));
+        assert!(*shared.get() == classic_theme());
+    }
 
     #[test]
     fn shell_chrome_is_dark_and_app_windows_are_ivory() {

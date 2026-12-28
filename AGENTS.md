@@ -15,6 +15,12 @@ window, history library, annotation editor), and **CLI verbs** (`shot`,
 architecture, dependencies, or conventions updates this file in the same
 stage and says so in its handoff. A stale AGENTS.md is a bug.
 
+> **2026-12-28, issue #16**: both processes follow the theme and mode chosen
+> in `theme.toml` while they run, with `libmidgard`'s `live` feature (which
+> adds `inotify`). See Conventions, The theme. `modules::classic_theme()` now
+> exists for tests only, so without a `theme.toml` the app draws the default
+> Midgard theme (Index) in the system's light or dark setting.
+>
 > **2026-12-28, issue #15**: colors and shapes come from the theme in full.
 > The region overlay draws with `midgard::canvas::SelectionChrome` (capture
 > scrim, `interaction.active`, `radius.selection`), and the editor canvas uses
@@ -28,8 +34,8 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > **2026-12-28, issue #14**: the design system is now the `libmidgard` crate
 > (import name `midgard`), pinned to the tag `libmidgard-v2.6.0`, in place of
 > `saola-theme` 0.15.0. Both processes draw its fixed Classic theme in light
-> mode, from `modules::classic_theme()`. Never build one with
-> `Theme::default()`: that is Index, a different look. The library's Classic
+> mode, from `modules::classic_theme()` (since issue #16 the theme comes from
+> `theme.toml`, see above). The library's Classic
 > has a darker terracotta (`#A85A28`, was `#C67139`) and draws no outline
 > around a window. The stage records below keep the old names.
 >
@@ -580,7 +586,7 @@ cargo run -- record start|stop|toggle [--preset hevc|av1|h264] [--audio none|mic
                                    # flushed and prints the saved path (~0.2 s, measured);
                                    # `toggle` reads the daemon's `Recording` property first.
                                    # `--audio` is **real as of Stage 13** (Opus, one track);
-                                   # it defaults to `capture.toml`'s `audio` knob, and `none` is
+                                   # it defaults to `audio` in `config.toml`'s `[capture]`, `none` is
                                    # how a keybind overrides a config that turned audio on. A
                                    # device that isn't there degrades the recording to video-only
                                    # with a warning toast — it never fails the recording.
@@ -1175,6 +1181,22 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   `modules::history`). In Classic light the shell's ground is ink and the
   window's is ivory, so the wrong one is visible at once. Pick it by *where
   the surface lives*, never by the color you want.
+- **The theme** is the one chosen in `theme.toml`, in the folder that holds
+  `config.toml` (`--config-dir` > `$MIDGARD_CONFIG_DIR` >
+  `$XDG_CONFIG_HOME/midgard` > `~/.config/midgard`). Each process reads it
+  once before iced starts (`midgard::live::initial_with`), keeps it as an
+  `Arc<Theme>`, and runs its own watcher (`live::subscription_with`).
+  `modules::follow_appearance` swaps it; a file that cannot be loaded keeps
+  the current look and prints one line. So:
+  - Never build a theme on a runtime path, and never copy a value out of it
+    that must follow a change: read it from `&Theme` in `view`. The daemon
+    hands its theme to the tray icon through `modules::SharedTheme`. An open
+    editor document keeps the colors, text font and text sizes it loaded
+    with.
+  - iced fixes its default font at start, so give every text a font from the
+    theme.
+  - `theme.sizes` is the same in every theme, so a change never resizes a
+    surface or a window.
 - **Where a value lives in the theme**: colors in `theme.ground(chrome)`
   (`surface`, `text`, `fill`, `control`, `interaction`, `scrim`), corner radii
   and stroke widths in `theme.geometry`, text sizes in

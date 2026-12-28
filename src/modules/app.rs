@@ -121,6 +121,7 @@
 //! button precedent on the Main tab.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
@@ -128,6 +129,7 @@ use iced::widget::{
     button, column, container, mouse_area, row, rule, scrollable, text, toggler, Space,
 };
 use iced::{window, Center, Element, Length, Padding, Subscription, Task};
+use midgard::live::{AppearanceEvent, WatchOptions};
 use midgard::theme::TypeRole;
 use midgard::{Chrome, ColorExt, Theme};
 use zbus::Connection;
@@ -135,7 +137,7 @@ use zbus::Connection;
 use crate::cli::{self, AudioSource, ShotKind};
 use crate::config::{CaptureConfig, ImageFormat, VideoPreset};
 use crate::dbus::Capture1Proxy;
-use crate::modules::{classic_theme, editor, history, picker};
+use crate::modules::{editor, follow_appearance, history, picker, watch_options};
 
 // ---------------------------------------------------------------------
 // Entry point
@@ -178,7 +180,11 @@ pub fn window_mode_from_action(action: Option<&cli::WindowAction>) -> WindowMode
 /// already available here (a plain enum, not yet boxed into the boot
 /// closure), so the branch costs nothing.
 pub fn run(mode: WindowMode, config_dir: Option<PathBuf>) -> iced::Result {
-    let theme = classic_theme();
+    let watch = watch_options(config_dir.as_deref());
+    // Read before iced starts, because the settings portal may take up to
+    // 250 ms. iced fixes its default font here; every text sets its own font
+    // from the theme of the moment, so a later change of font still shows.
+    let theme = midgard::live::initial_with(&watch);
     let default_font = midgard::convert::ui_font(&theme);
     let (size, resizable) = match &mode {
         WindowMode::Main => (
@@ -188,7 +194,14 @@ pub fn run(mode: WindowMode, config_dir: Option<PathBuf>) -> iced::Result {
         WindowMode::Edit(_) => (editor_window_size(&theme), true),
     };
 
-    let boot = move || App::boot(mode.clone(), config_dir.as_deref());
+    let boot = move || {
+        App::boot(
+            mode.clone(),
+            config_dir.as_deref(),
+            Arc::clone(&theme),
+            watch.clone(),
+        )
+    };
 
     iced::application(boot, App::update, App::view)
         .title(App::title)
@@ -345,7 +358,10 @@ enum ViewState {
 
 /// The window process's whole state.
 struct App {
-    theme: Theme,
+    /// The theme chosen in `theme.toml`. `Message::Appearance` replaces it.
+    theme: Arc<Theme>,
+    /// Where this process's theme watcher looks.
+    watch: WatchOptions,
     config: CaptureConfig,
     /// `None` until the boot-time `connect` task resolves — see
     /// [`App::boot`]/[`connect`]. The Capture/Record button is disabled the
@@ -391,8 +407,12 @@ struct App {
 }
 
 impl App {
-    fn boot(mode: WindowMode, config_dir: Option<&Path>) -> (App, Task<Message>) {
-        let theme = classic_theme();
+    fn boot(
+        mode: WindowMode,
+        config_dir: Option<&Path>,
+        theme: Arc<Theme>,
+        watch: WatchOptions,
+    ) -> (App, Task<Message>) {
         let config = CaptureConfig::load(config_dir);
 
         let view = match &mode {
@@ -409,7 +429,14 @@ impl App {
             },
         };
 
-        let state = App {
+        let state = App::new(theme, watch, config, view);
+
+        (state, Task::perform(connect(), Message::Connected))
+    }
+
+    /// The window's state before anything has happened.
+    fn new(theme: Arc<Theme>, watch: WatchOptions, config: CaptureConfig, view: ViewState) -> App {
+        App {
             target: ShotKind::Fullscreen,
             record_target: cli::RecordKind::Fullscreen,
             delay: config.delay,
@@ -418,6 +445,7 @@ impl App {
             preset: config.video_preset,
             audio: AudioChoice::from_option(config.audio),
             theme,
+            watch,
             config,
             connection: None,
             window_id: None,
@@ -426,9 +454,7 @@ impl App {
             busy: false,
             recording_pending: false,
             feedback: None,
-        };
-
-        (state, Task::perform(connect(), Message::Connected))
+        }
     }
 
     fn title(&self) -> String {
@@ -469,7 +495,7 @@ impl App {
         }
     }
 
-    /// Two jobs: learn this process's one window's `Id`, the first time it
+    /// Three jobs: follow the theme, learn this process's one window's `Id`, the first time it
     /// opens, and — **Stage 12** — listen for `RecordingFinished`/`Error` on
     /// [`record_signal_stream`]. The latter runs for this window's whole
     /// life (not just while a recording is pending) because it is a plain
@@ -485,6 +511,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             window::open_events().map(Message::WindowOpened),
+            midgard::live::subscription_with(self.watch.clone()).map(Message::Appearance),
             Subscription::run(record_signal_stream),
         ])
     }
@@ -501,6 +528,14 @@ impl App {
             }
             Message::Connected(Err(err)) => {
                 self.feedback = Some(Err(err));
+                Task::none()
+            }
+            // `view` and `theme` read `self.theme`, so the next frame is
+            // restyled. An open document keeps its own colors and text font
+            // (`editor::EditorState::load`), and the window keeps its size:
+            // `theme.sizes` is the same in every theme.
+            Message::Appearance(event) => {
+                follow_appearance(&mut self.theme, event);
                 Task::none()
             }
             Message::ModeSelected(mode) => {
@@ -1192,6 +1227,9 @@ fn file_label(path: &Path) -> String {
 #[derive(Debug, Clone)]
 enum Message {
     WindowOpened(window::Id),
+    /// The theme watcher's report: `theme.toml` or the system's light or dark
+    /// setting changed.
+    Appearance(AppearanceEvent),
     Connected(Result<Connection, String>),
     ModeSelected(CaptureMode),
     TargetSelected(ShotKind),
@@ -1505,6 +1543,77 @@ fn editor_error_view(theme: &Theme, path: &Path, err: &str) -> Element<'static, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::{classic_theme, every_theme, rejected_event};
+
+    /// An app on the Main tab, without reading this machine's settings.
+    fn app(view: ViewState) -> App {
+        App::new(
+            Arc::new(classic_theme()),
+            watch_options(None),
+            CaptureConfig::default(),
+            view,
+        )
+    }
+
+    fn changed(app: &mut App, theme: Theme) {
+        let event = AppearanceEvent::Changed(Arc::new(theme));
+        let _ = app.update(Message::Appearance(event));
+    }
+
+    // -- the theme ------------------------------------------------------
+
+    #[test]
+    fn a_changed_theme_replaces_the_windows_theme() {
+        let mut app = app(ViewState::Main);
+        for (name, theme) in every_theme() {
+            changed(&mut app, theme.clone());
+            assert!(*app.theme == theme, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_theme_keeps_the_windows_theme() {
+        let mut app = app(ViewState::Main);
+        let _ = app.update(Message::Appearance(rejected_event()));
+        assert!(*app.theme == classic_theme());
+    }
+
+    #[test]
+    fn a_changed_theme_keeps_the_unsaved_annotations() {
+        let file =
+            std::env::temp_dir().join(format!("skuggsja-theme-editor-{}.png", std::process::id()));
+        ::image::RgbaImage::new(64, 64).save(&file).expect("write");
+        let state = editor::EditorState::load(&file, &classic_theme(), ImageFormat::Png, 90);
+        std::fs::remove_file(&file).ok();
+        let mut app = app(ViewState::Editor {
+            path: file,
+            editor: state.map(Box::new),
+        });
+        for message in [
+            editor::Message::ToolSelected(editor::Tool::Rectangle),
+            editor::Message::Pressed(iced::Point::new(8.0, 8.0)),
+            editor::Message::PointerMoved(iced::Point::new(40.0, 40.0)),
+            editor::Message::Released(iced::Point::new(40.0, 40.0)),
+        ] {
+            let _ = app.update(Message::Editor(message));
+        }
+        let drawn = annotations(&app);
+        assert_eq!(drawn.len(), 1);
+
+        for (name, theme) in every_theme() {
+            changed(&mut app, theme);
+            assert_eq!(annotations(&app), drawn, "{name}");
+        }
+    }
+
+    fn annotations(app: &App) -> Vec<editor::Annotation> {
+        match &app.view {
+            ViewState::Editor {
+                editor: Ok(state), ..
+            } => state.annotations().to_vec(),
+            _ => Vec::new(),
+        }
+    }
 
     // -- window_mode_from_action --------------------------------------
 
