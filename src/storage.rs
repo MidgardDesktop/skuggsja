@@ -67,7 +67,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
@@ -92,6 +92,11 @@ const TEXT_MIME: &str = "text/plain;charset=utf-8";
 /// so this is generous by three orders of magnitude; the cap exists so a
 /// pathological directory can't spin forever.
 const MAX_FILENAME_ATTEMPTS: u32 = 1000;
+
+/// How long a row waits for another writer of the history index before it is
+/// written anyway. A writer holds the lock for one small write.
+const INDEX_LOCK_WAIT: Duration = Duration::from_millis(500);
+const INDEX_LOCK_RETRY: Duration = Duration::from_millis(5);
 
 /// Everything that can go wrong between "we have pixels" and "the file is on
 /// disk".
@@ -1005,23 +1010,29 @@ fn append_history(path: &Path, entry: &HistoryEntry) -> Result<(), io::Error> {
 
 /// Appends one already-serialized line (plus its newline).
 ///
-/// The daemon and `--no-daemon` shots are separate processes, so writers are
-/// serialized with a lock on the file itself, released when it is closed.
-/// Under the lock, a last row that was cut short is ended first, so that it
-/// does not swallow the new one.
+/// The daemon and `--no-daemon` shots are separate processes, so writers take
+/// turns with a lock on the file itself, released when it is closed. Under
+/// the lock, a last row that was cut short is ended first, so that it does
+/// not swallow the new one.
+///
+/// A screenshot must not wait on the index, so without the lock (held too
+/// long elsewhere, or not supported by the filesystem) the row is written
+/// anyway. The end of the file can then change at any moment, so the row
+/// always starts with a line break; readers skip the blank line this can
+/// leave.
 fn append_history_line(path: &Path, line: &str) -> Result<(), io::Error> {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .open(path)?;
-    // Some filesystems cannot lock. The row is still worth writing there, and
-    // it goes out in one write to a file opened for appending.
-    let _ = file.lock();
+    let locked = lock_briefly(&file);
 
     let mut row = Vec::with_capacity(line.len() + 2);
     let length = file.metadata()?.len();
-    if length > 0 {
+    if !locked {
+        row.push(b'\n');
+    } else if length > 0 {
         let mut last = [0];
         file.read_exact_at(&mut last, length - 1)?;
         if last != *b"\n" {
@@ -1031,6 +1042,21 @@ fn append_history_line(path: &Path, line: &str) -> Result<(), io::Error> {
     row.extend_from_slice(line.as_bytes());
     row.push(b'\n');
     file.write_all(&row)
+}
+
+/// Takes the lock on the index, trying for at most [`INDEX_LOCK_WAIT`].
+/// `false` when it is still held elsewhere or cannot be taken at all.
+fn lock_briefly(file: &fs::File) -> bool {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < INDEX_LOCK_WAIT => {
+                std::thread::sleep(INDEX_LOCK_RETRY);
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Serializes one entry. Pure, so the format itself is unit-tested without
@@ -2073,5 +2099,65 @@ mod tests {
         // whoever runs the test.
         let dir = TempDir::new("history-unreadable");
         assert!(read_history_entries(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_held_lock_delays_a_row_only_briefly_and_damages_nothing() {
+        let dir = TempDir::new("history-held-lock");
+        let path = dir.path().join("history.jsonl");
+        append_history(&path, &numbered_entry(1)).expect("append");
+
+        // Another process stops half way through a row, still holding the lock.
+        let mut holder = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        holder.lock().expect("lock");
+        holder
+            .write_all(b"{\"v\":1,\"unix\":9")
+            .expect("half a row");
+
+        let (done, returned) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || done.send(append_history(&path, &numbered_entry(2)))
+        });
+        let outcome = returned.recv_timeout(std::time::Duration::from_secs(10));
+        let while_held = readable_rows(&path);
+        drop(holder);
+        let _ = writer.join();
+
+        outcome
+            .expect("the append returns while the lock is held")
+            .expect("append");
+        assert_eq!(while_held, vec![1, 2]);
+        append_history(&path, &numbered_entry(3)).expect("append");
+        assert_eq!(readable_rows(&path), vec![1, 2, 3]);
+    }
+
+    /// Without the lock, another writer can add half a row between looking at
+    /// the end of the file and writing, so the row always starts a new line.
+    #[test]
+    fn a_row_written_without_the_lock_always_starts_a_new_line() {
+        let dir = TempDir::new("history-unlocked");
+        let path = dir.path().join("history.jsonl");
+        append_history_line(&path, "first").expect("append");
+
+        let holder = fs::File::open(&path).expect("open");
+        holder.lock().expect("lock");
+        let (done, returned) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || done.send(append_history_line(&path, "second"))
+        });
+        let outcome = returned.recv_timeout(std::time::Duration::from_secs(10));
+        drop(holder);
+        let _ = writer.join();
+
+        outcome.expect("returns").expect("append");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read back"),
+            "first\n\nsecond\n"
+        );
     }
 }

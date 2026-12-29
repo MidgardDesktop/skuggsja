@@ -1405,7 +1405,9 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   ignore unknown keys and skip unparseable lines, decoding one line at a
   time; only a missing index is an empty history, and any other read error is
   shown in the library. A writer locks the file (several processes append)
-  and ends a cut-short last row before adding its own. Full spec on
+  and ends a cut-short last row before adding its own; it waits at most
+  500 ms for the lock, then writes anyway, on a line of its own, so the index
+  never stalls a screenshot. Full spec on
   `storage::HistoryEntry`; `storage::read_history_entries` (Stage 16) is the
   one reader, and `modules::history` is its consumer. Clipboard and
   index failures **warn and continue** — the file is already on disk.
