@@ -458,7 +458,7 @@ impl FfmpegSink {
         eprintln!(
             "skuggsja: encode: ffmpeg {}",
             args.iter()
-                .map(|arg| arg.as_str())
+                .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -1601,7 +1601,7 @@ mod tests {
         let mut args = ffmpeg_args(&spec, &choice, "error");
         let codec = args.iter().position(|arg| arg == "-c:v").unwrap();
         let end = args.iter().position(|arg| arg == "-g").unwrap();
-        args.splice(codec + 1..end, ["mpeg4".to_string()]);
+        args.splice(codec + 1..end, ["mpeg4".into()]);
 
         let mut child = Command::new("ffmpeg")
             .args(&args)

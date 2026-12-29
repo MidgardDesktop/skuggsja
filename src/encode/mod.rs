@@ -38,6 +38,7 @@
 //! (`ffmpeg_cli::FfmpegSink::start`) and the trait covers only what a *live*
 //! sink can be asked to do.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -683,15 +684,15 @@ pub fn mix_arguments(audio: &AudioSpec) -> Option<Vec<String>> {
 /// and lets `$MIDGARD_CAPTURE_FFMPEG_LOGLEVEL` override it, because "is this
 /// really hardware?" is answered by lines ffmpeg only prints at `verbose`
 /// (§3.1's `VAEntrypointEncSlice`).
-pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) -> Vec<String> {
+pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) -> Vec<OsString> {
     /// Appends a run of literal flags. A free function rather than a closure
     /// capturing `args`, so it does not hold a borrow across the
     /// `args.push(..)` calls interleaved with it.
-    fn push(args: &mut Vec<String>, values: &[&str]) {
-        args.extend(values.iter().map(|value| (*value).to_string()));
+    fn push(args: &mut Vec<OsString>, values: &[&str]) {
+        args.extend(values.iter().map(|value| OsString::from(*value)));
     }
 
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
 
     // -- global -------------------------------------------------------
     push(
@@ -708,8 +709,8 @@ pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) ->
         &mut args,
         &["-f", "rawvideo", "-pixel_format", VideoSpec::PIXEL_FORMAT],
     );
-    args.push("-video_size".to_string());
-    args.push(format!("{}x{}", spec.video.width, spec.video.height));
+    args.push("-video_size".into());
+    args.push(format!("{}x{}", spec.video.width, spec.video.height).into());
     // **Stage 13.** The input *time base*, not a frame rate — read
     // [`RAWVIDEO_TIMEBASE_HZ`] before touching this pair; the two lines are
     // only safe together.
@@ -727,35 +728,35 @@ pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) ->
     if let Some(audio) = &spec.audio {
         for source in &audio.sources {
             if let Some(offset) = audio.itsoffset {
-                args.push("-itsoffset".to_string());
-                args.push(format!("{offset}"));
+                args.push("-itsoffset".into());
+                args.push(format!("{offset}").into());
             }
             push(&mut args, &["-f", "pulse"]);
-            args.push("-i".to_string());
-            args.push(source.clone());
+            args.push("-i".into());
+            args.push(source.clone().into());
         }
     }
 
     // -- output -------------------------------------------------------
     if let Some(device) = &choice.vaapi_device {
-        args.push("-vaapi_device".to_string());
-        args.push(device.to_string_lossy().into_owned());
+        args.push("-vaapi_device".into());
+        args.push(device.as_os_str().to_os_string());
     }
     // The mix graph, if any — before `-vf`/`-map`-less output options, since
     // it introduces the labels the `-map`s in it refer to.
     if let Some(mix) = spec.audio.as_ref().and_then(mix_arguments) {
-        args.extend(mix);
+        args.extend(mix.into_iter().map(OsString::from));
     }
     // Stream-qualified (`:v`) rather than §3.7's bare `-fps_mode vfr`: with an
     // audio input present the bare form would also apply to the audio stream,
     // where it means nothing useful. Identical to the measured command line
     // for the video-only case Stage 11 ships.
     push(&mut args, &["-fps_mode:v", "vfr"]);
-    args.push("-vf".to_string());
-    args.push(filter_chain(choice.encoder, &spec.video));
-    args.push("-c:v".to_string());
-    args.push(choice.encoder.as_str().to_string());
-    args.extend(choice.encoder.codec_args());
+    args.push("-vf".into());
+    args.push(filter_chain(choice.encoder, &spec.video).into());
+    args.push("-c:v".into());
+    args.push(choice.encoder.as_str().to_string().into());
+    args.extend(choice.encoder.codec_args().into_iter().map(OsString::from));
 
     if spec.audio.is_some() {
         push(&mut args, &["-c:a", "libopus", "-b:a", "96k"]);
@@ -780,9 +781,9 @@ pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) ->
         push(&mut args, &["-flush_packets", "1"]);
     }
 
-    args.push("-f".to_string());
-    args.push(spec.preset.muxer().to_string());
-    args.push(spec.path.to_string_lossy().into_owned());
+    args.push("-f".into());
+    args.push(spec.preset.muxer().to_string().into());
+    args.push(spec.path.as_os_str().to_os_string());
 
     args
 }
@@ -1013,8 +1014,11 @@ mod tests {
         }
     }
 
-    fn joined(args: &[String]) -> String {
-        args.join(" ")
+    fn joined(args: &[OsString]) -> String {
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     // -- presets ------------------------------------------------------
@@ -1372,6 +1376,22 @@ mod tests {
         assert!(line.contains("-c:v hevc_vaapi -b:v 20M"), "{line}");
         assert!(line.contains("-f matroska /tmp/out.mkv"), "{line}");
         assert!(!line.contains("movflags"), "{line}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_args_preserve_non_utf8_output_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(
+            b"/tmp/capture-\xff/Recording_2026-12-28.mkv".to_vec(),
+        ));
+        let mut recording = spec(2560, 1600, EncodePreset::Hevc);
+        recording.path = path.clone();
+
+        let args = ffmpeg_args(&recording, &hevc_choice(), "warning");
+
+        assert_eq!(args.last().map(OsString::as_os_str), Some(path.as_os_str()));
     }
 
     #[test]

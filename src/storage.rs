@@ -272,8 +272,17 @@ fn save_capture_named(
     let png_sidecar = match (&png_bytes, options.png_also, options.format) {
         (Some(bytes), true, ImageFormat::Webp) => {
             let sidecar = dir.join(format!("{stem}.png"));
-            reservation.fill(&sidecar, bytes)?;
-            Some(sidecar)
+            match reservation.fill(&sidecar, bytes) {
+                Ok(()) => Some(sidecar),
+                Err(err) => {
+                    eprintln!(
+                        "skuggsja: saved {} but could not write its optional PNG copy {}: {err}",
+                        path.display(),
+                        sidecar.display()
+                    );
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -701,10 +710,13 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
 
 fn write_contents(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
-    if tests::WRITES_FAIL.get() {
-        // A disk that fills up part way through.
-        file.write_all(&bytes[..bytes.len() / 2])?;
-        return Err(io::ErrorKind::StorageFull.into());
+    if let Some(successful_writes_left) = tests::WRITES_FAIL_AFTER.get() {
+        if successful_writes_left == 0 {
+            // A disk that fills up part way through.
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        tests::WRITES_FAIL_AFTER.set(Some(successful_writes_left - 1));
     }
     file.write_all(bytes)
 }
@@ -1192,10 +1204,10 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// Makes this thread's writes fail. Thread-local, so tests running
-        /// in parallel are not affected.
-        pub(super) static WRITES_FAIL: std::cell::Cell<bool> =
-            const { std::cell::Cell::new(false) };
+        /// Fails a write after this many successful writes on this test
+        /// thread. Thread-local, so parallel tests are not affected.
+        pub(super) static WRITES_FAIL_AFTER: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
     }
 
     /// A scratch directory unique to this test, removed on drop. Avoids
@@ -1644,7 +1656,7 @@ mod tests {
         let dir = TempDir::new("failed-save");
         let options = options(dir.path(), ImageFormat::Webp, true);
 
-        WRITES_FAIL.set(true);
+        WRITES_FAIL_AFTER.set(Some(0));
         let result = save_capture_named(
             &frame(8, 8),
             &options,
@@ -1653,13 +1665,53 @@ mod tests {
             None,
             SAME_SECOND,
         );
-        WRITES_FAIL.set(false);
+        WRITES_FAIL_AFTER.set(None);
 
         assert!(
             matches!(result, Err(StorageError::Write { .. })),
             "{result:?}"
         );
         assert_eq!(file_names(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn failed_png_sidecar_keeps_the_primary_capture_and_history_row() {
+        let dir = TempDir::new("failed-png-sidecar");
+        let data = TempDir::new("failed-png-sidecar-data");
+        let index = data.path().join("saola/capture/history.jsonl");
+        let options = options(dir.path(), ImageFormat::Webp, true);
+
+        // The primary image is the first atomic write; fail the optional PNG
+        // copy after its temp file has received a partial payload.
+        WRITES_FAIL_AFTER.set(Some(1));
+        let result = save_capture_named(
+            &frame(8, 8),
+            &options,
+            ShotKind::Fullscreen,
+            ClipboardOwner::DetachedHelper,
+            Some(&index),
+            SAME_SECOND,
+        );
+        WRITES_FAIL_AFTER.set(None);
+
+        let saved = result.expect("the primary image is still a successful capture");
+        assert!(saved.path.is_file());
+        assert_eq!(saved.png_sidecar, None);
+        assert_eq!(
+            file_names(dir.path()),
+            vec![format!("{SAME_SECOND}.webp")],
+            "the failed PNG and its partial temp file are removed"
+        );
+
+        let contents = fs::read_to_string(&index).expect("the history row is appended");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "one successful primary capture is indexed");
+        let entry: serde_json::Value = serde_json::from_str(lines[0]).expect("valid JSON");
+        assert_eq!(entry["path"], saved.path.to_string_lossy().into_owned());
+        assert!(
+            entry.get("png").is_none(),
+            "a missing sidecar is not indexed"
+        );
     }
 
     #[test]
