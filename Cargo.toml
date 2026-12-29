@@ -352,16 +352,21 @@ pipewire = { version = "0.10", features = ["v0_3_33"] }
 #   - `signal`: `tokio::signal::unix::{signal, SignalKind}` for that same wait.
 #   - `time`: `tokio::time::sleep` in `dbus::ensure_daemon_running`'s bounded poll for
 #     a freshly spawned daemon to claim the bus name.
-# `net`/`sync`/`process` are deliberately not listed: zbus's own `tokio` feature (see
+#   - `sync`: `tokio::sync::Semaphore`, the line in which screenshots wait for each
+#     other (`shutter::Line`). It hands out its permits in order and can be closed when
+#     the daemon quits; `futures`' mutex does neither. zbus turns the feature on
+#     anyway, so this builds nothing new.
+# `net`/`process` are deliberately not listed: zbus's own `tokio` feature (see
 # above) already pulls whatever socket I/O it needs and Cargo unifies features across
 # the graph (a second declaration here would be a no-op, not a smaller build); nothing
-# in this crate yet needs `tokio::sync` channels or `tokio::process` (the daemon is
+# in this crate yet needs `tokio::process` (the daemon is
 # spawned with `std::process::Command`, deliberately fire-and-forget — see
 # `dbus::spawn_daemon_detached`'s doc comment).
 tokio = { version = "1", default-features = false, features = [
     "rt-multi-thread",
     "macros",
     "signal",
+    "sync",
     "time",
 ] }
 # Survey, 2026-08-09 (Stage 15 — the Text tool's raster half). PLAN.md's

@@ -10,8 +10,8 @@
 //! boot — while every capture backend stayed a stub.
 //!
 //! **Stage 5 made `shot` real**, both ways: `run_shot_in_process`
-//! (`--no-daemon`) and the daemon's `Screenshot` method call the same two
-//! library functions (`capture::take_screenshot` then
+//! (`--no-daemon`) and the daemon's `Screenshot` method use the same library
+//! functions (`capture::resolve_target`, `capture::capture_target` and
 //! `storage::save_capture`), and the saved path prints to stdout.
 //!
 //! **Stage 7 made an interactive `--region` real** — through the daemon
@@ -240,10 +240,10 @@ async fn connect_to_daemon() -> Result<zbus::Connection, CliRunError> {
 /// `shot`: resolve flags-over-config into a `CaptureOptions`, then either
 /// call the daemon over D-Bus or (`--no-daemon`) run in-process.
 ///
-/// Both branches end up in the same two library calls —
-/// `capture::take_screenshot` then `storage::save_capture` — because the
-/// daemon's `Screenshot` method calls exactly those too (`dbus.rs`). The
-/// only differences are where they run and who owns the clipboard
+/// Both branches end up in the same library calls: `capture::resolve_target`,
+/// `capture::capture_target` and `storage::save_capture`. The differences are
+/// where they run, that the daemon takes one shot at a time and clears its own
+/// surfaces off the screen first (`shutter`), and who owns the clipboard
 /// afterwards; see `storage::ClipboardOwner`.
 fn run_shot(config_dir: Option<&Path>, args: cli::ShotArgs) -> Result<String, CliRunError> {
     let config = CaptureConfig::load(config_dir);
@@ -654,9 +654,11 @@ fn run_daemon(config_dir: Option<&Path>) -> ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurfaceRole {
     /// The full-output camera-flash fade (`modules::flash`). **Spawned once,
-    /// at boot** (`Daemon::boot`), and kept mapped for the daemon's whole
-    /// life — see `Daemon::boot`'s doc comment for why a per-capture
-    /// spawn/unmap (Stage 6's first draft) turned out to be the wrong shape.
+    /// at boot** (`Daemon::boot`), and kept mapped — see `Daemon::boot`'s doc
+    /// comment for why a per-capture spawn/unmap (Stage 6's first draft)
+    /// turned out to be the wrong shape. The one exception is a shot that
+    /// comes while the flash of the one before it may still show: a new
+    /// surface takes the old one's place (`Daemon::end_flash`).
     /// Idle, it renders fully transparent (`Flash::opacity` is `0.0`) and is
     /// click-through (`events_transparent: true`), so a permanently-mapped
     /// surface costs nothing visible or interactive between screenshots.
@@ -703,6 +705,10 @@ struct Daemon {
     /// Where this process's theme watcher looks.
     watch: WatchOptions,
     flash: modules::flash::Flash,
+    /// The flash surface's Id.
+    flash_surface: Option<window::Id>,
+    /// Flash surfaces that go as soon as a newer one is open, oldest first.
+    old_flash_surfaces: Vec<window::Id>,
     toasts: modules::toast::ToastStack,
     /// The toast surface's Id, while one is mapped.
     toast_surface: Option<window::Id>,
@@ -738,8 +744,9 @@ struct Daemon {
     /// `overlay_surface`/`toast_surface` play for their own surfaces.
     countdown_surface: Option<window::Id>,
     /// How many shots are taking their picture right now. While it is not
-    /// zero, no toast and no countdown is mapped. A number and not a flag,
-    /// because two shots can overlap and the first to finish must not put a
+    /// zero, no toast and no countdown is mapped, and no flash starts. A
+    /// number and not a flag, because a shot can overlap with the frozen
+    /// picture of a region selection, and the first to finish must not put a
     /// toast into the second one's picture.
     captures: usize,
     /// Surfaces this daemon asked to be removed and that are not destroyed
@@ -747,6 +754,8 @@ struct Daemon {
     closing: HashMap<window::Id, Instant>,
     /// The shots waiting for `closing` to become empty.
     awaiting_clear: Vec<mpsc::Sender<usize>>,
+    /// The line of shots, shared with the D-Bus service.
+    line: shutter::Line,
     /// The one recorder, shared with the D-Bus service and the tray.
     recorder: dbus::SharedRecorder,
     /// The daemon is on its way out: no new selection opens.
@@ -799,7 +808,7 @@ impl Daemon {
         };
         daemon.tray_theme.set(Arc::clone(&theme));
         daemon.theme = theme;
-        let (_id, task) = daemon.spawn_surface(SurfaceRole::Flash, flash_surface_settings());
+        let task = daemon.spawn_flash_surface();
         (daemon, task)
     }
 
@@ -811,6 +820,8 @@ impl Daemon {
                     return Task::none();
                 }
                 self.quitting = true;
+                // The shots still in the line fail now, with a reason.
+                self.line.close();
                 // The selection holds the keyboard, so it goes first, and
                 // with it everything else that is on the screen. What records
                 // was told to stop before this message was sent
@@ -840,7 +851,11 @@ impl Daemon {
             // don't share that lifecycle).
             Message::CaptureTaken { path, thumbnail } => {
                 let now = Instant::now();
-                self.flash.trigger(now);
+                // Another shot is taking its picture, which must not show
+                // this one's flash.
+                if self.captures == 0 {
+                    self.flash.trigger(now);
+                }
                 self.toasts.push(PathBuf::from(path), thumbnail.0, now);
                 self.sync_toast_surface()
             }
@@ -926,6 +941,22 @@ impl Daemon {
             Message::ScreenReleased => {
                 self.captures = self.captures.saturating_sub(1);
                 Task::batch([self.sync_toast_surface(), self.sync_countdown_surface()])
+            }
+            Message::SurfaceOpened(id) => {
+                // Every flash surface older than this one can go. This one may
+                // be old itself, when a slow compositor opens it only after
+                // the next shot asked for another.
+                let older = if self.flash_surface == Some(id) {
+                    self.old_flash_surfaces.len()
+                } else {
+                    let place = self.old_flash_surfaces.iter().position(|old| *old == id);
+                    place.unwrap_or(0)
+                };
+                Task::batch(
+                    self.old_flash_surfaces
+                        .drain(..older)
+                        .map(|id| Task::done(Message::RemoveWindow(id))),
+                )
             }
             Message::SurfaceClosed(id) => {
                 self.closing.remove(&id);
@@ -1031,6 +1062,7 @@ impl Daemon {
         let now = Instant::now();
         let shared = SharedState {
             theme: self.tray_theme.clone(),
+            line: self.line.clone(),
             recorder: self.recorder.clone(),
         };
         Subscription::batch([
@@ -1042,6 +1074,7 @@ impl Daemon {
                 .map(Message::Flash),
             self.toasts.subscription().map(Message::Toast),
             self.countdown.subscription(now).map(Message::Countdown),
+            window::open_events().map(Message::SurfaceOpened),
             window::close_events().map(Message::SurfaceClosed),
             // Raw input, **only while a selection is in progress**. Gated
             // for the same reason the flash/toast ticks are: this is the
@@ -1214,8 +1247,41 @@ impl Daemon {
         }
     }
 
-    /// Take the countdown and the toasts off the screen for one shot, and
-    /// tell it when they are gone.
+    fn spawn_flash_surface(&mut self) -> Task<Message> {
+        let (id, task) = self.spawn_surface(SurfaceRole::Flash, flash_surface_settings());
+        self.flash_surface = Some(id);
+        task
+    }
+
+    /// Put a fresh flash surface in the place of the present one, if the flash
+    /// of an earlier shot may still be on the screen.
+    ///
+    /// Waiting for the fade to end would not do: nothing reports that its last,
+    /// transparent frame is shown, while a removed surface is reported. A shot
+    /// that comes later than [`FLASH_SETTLED`] finds a transparent surface and
+    /// leaves it alone.
+    ///
+    /// The old surface goes only when the new one is open
+    /// (`Message::SurfaceOpened`). `iced_layershell` drops its renderer with
+    /// the last surface, and making a new one for every shot of a burst takes
+    /// longer than [`shutter::CLEAR_LIMIT`] on a busy machine.
+    fn end_flash(&mut self, now: Instant) -> Task<Message> {
+        let fade = modules::flash::fade(&self.theme) + FLASH_SETTLED;
+        if !self.flash.is_active(now, fade) {
+            return Task::none();
+        }
+        self.flash = modules::flash::Flash::default();
+        if let Some(old) = self.flash_surface.take() {
+            self.windows.remove(&old);
+            // The shot waits for it from now on.
+            self.closing.insert(old, now);
+            self.old_flash_surfaces.push(old);
+        }
+        self.spawn_flash_surface()
+    }
+
+    /// Take the countdown, the toasts and a fading flash off the screen for
+    /// one shot, and tell it when they are gone.
     ///
     /// **"Gone" is an event, not a guess.** A removal takes a few turns of
     /// the event loop, and a surface that was only just asked for is created
@@ -1234,7 +1300,11 @@ impl Daemon {
         // A card that goes away under the pointer never hears that the
         // pointer left, and would stay paused forever.
         self.toasts.resume_all(now);
-        let task = Task::batch([self.sync_toast_surface(), self.sync_countdown_surface()]);
+        let task = Task::batch([
+            self.end_flash(now),
+            self.sync_toast_surface(),
+            self.sync_countdown_surface(),
+        ]);
         self.awaiting_clear.push(cleared);
         self.answer_cleared();
         task
@@ -1365,6 +1435,10 @@ impl Daemon {
     }
 }
 
+/// How long after its fade the flash still counts as possibly visible: a
+/// generous allowance for the last, transparent frame to be drawn and shown.
+const FLASH_SETTLED: Duration = Duration::from_secs(1);
+
 /// The flash surface's layer-shell settings: the whole output, click
 /// through, no keyboard, no reservation. `Layer::Overlay` — the same layer
 /// `saola-panel::popover.rs` uses for "must sit above everything else,
@@ -1374,7 +1448,8 @@ impl Daemon {
 /// CLAUDE.md's Architecture section already documents this as an
 /// acceptable v0.1 limitation shared with the not-yet-built region overlay.
 ///
-/// Called exactly once, from `Daemon::boot` — see that method's doc comment
+/// Used at boot, and again for a shot that comes while a flash is still
+/// fading (`Daemon::end_flash`) — see `Daemon::boot`'s doc comment
 /// for the live nested-niri finding that moved the flash surface's spawn
 /// from "on the first `CaptureTaken`" (this stage's first draft) to boot
 /// time: a surface created fresh per capture can lose its entire ~140 ms
@@ -1666,6 +1741,8 @@ enum Message {
     ClearScreen(mpsc::Sender<usize>),
     /// That shot has its picture — [`dbus::DaemonEvent::ScreenReleased`].
     ScreenReleased,
+    /// A surface of this daemon has drawn its first frame.
+    SurfaceOpened(window::Id),
     /// A surface of this daemon was destroyed.
     SurfaceClosed(window::Id),
     /// Wraps [`modules::countdown::Message`] (just `Tick`) — the pill's own
@@ -1776,11 +1853,12 @@ impl ShutdownReason {
 #[derive(Clone)]
 struct SharedState {
     theme: modules::SharedTheme,
+    line: shutter::Line,
     recorder: dbus::SharedRecorder,
 }
 
-/// iced keys a subscription on a hash of its data. Both fields are made once
-/// and live as long as the daemon, so one of them is enough.
+/// iced keys a subscription on a hash of its data. Every field is made once
+/// and lives as long as the daemon, so one of them is enough.
 impl std::hash::Hash for SharedState {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.theme.hash(state);
@@ -1819,7 +1897,11 @@ async fn ask_to_quit(
 /// If `sender.send(..)` ever fails (the iced runtime shut down), the loop
 /// simply stops — there's nothing further to forward to.
 fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
-    let SharedState { theme, recorder } = shared.clone();
+    let SharedState {
+        theme,
+        line,
+        recorder,
+    } = shared.clone();
     iced::stream::channel(8, async move |mut sender: mpsc::Sender<Message>| {
         let connection = match zbus::Connection::session().await {
             Ok(connection) => connection,
@@ -1837,7 +1919,7 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
         // up method calls.
         let (events_tx, mut events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
 
-        match dbus::serve(&connection, events_tx, theme, recorder.clone()).await {
+        match dbus::serve(&connection, events_tx, theme, line, recorder.clone()).await {
             Ok(dbus::ServeOutcome::Serving) => {
                 while let Some(event) = events_rx.next().await {
                     let message = match event {
@@ -2116,6 +2198,93 @@ mod tests {
         let _ = daemon.update(Message::ScreenReleased);
         assert!(daemon.toast_surface.is_some());
         assert!(daemon.countdown_surface.is_some());
+    }
+
+    fn shot_saved(daemon: &mut Daemon, path: &str) {
+        let _ = daemon.update(Message::CaptureTaken {
+            path: path.to_string(),
+            thumbnail: Thumbnail(image::Handle::from_rgba(1, 1, vec![0; 4])),
+        });
+    }
+
+    #[test]
+    fn a_shot_waits_until_the_flash_of_the_one_before_is_destroyed() {
+        let mut daemon = boot(modules::classic_theme());
+        shot_saved(&mut daemon, "/tmp/first.webp");
+        let flash = daemon.flash_surface.expect("mapped since boot");
+        let toast = daemon.toast_surface.expect("the first shot's card");
+
+        let mut answer = clear(&mut daemon);
+        let fresh = daemon.flash_surface.expect("never without one");
+        assert_ne!(fresh, flash);
+        assert_eq!(daemon.windows.get(&fresh), Some(&SurfaceRole::Flash));
+
+        // The old one stays until the new one is open.
+        let _ = daemon.update(Message::SurfaceClosed(toast));
+        assert_eq!(daemon.old_flash_surfaces, [flash]);
+        let _ = daemon.update(Message::SurfaceOpened(fresh));
+        assert!(daemon.old_flash_surfaces.is_empty());
+        assert!(answer.try_recv().is_err(), "the flash is still there");
+
+        let _ = daemon.update(Message::SurfaceClosed(flash));
+        assert_eq!(answer.try_recv().ok(), Some(1), "only the new surface");
+    }
+
+    #[test]
+    fn flash_surfaces_do_not_pile_up_when_they_open_late() {
+        let mut daemon = boot(modules::classic_theme());
+        let mut surfaces = vec![daemon.flash_surface.expect("mapped since boot")];
+        for _ in 0..3 {
+            daemon.flash.trigger(Instant::now());
+            let _ = clear(&mut daemon);
+            surfaces.push(daemon.flash_surface.expect("never without one"));
+        }
+        assert_eq!(daemon.old_flash_surfaces, surfaces[..3]);
+
+        let _ = daemon.update(Message::SurfaceOpened(surfaces[2]));
+        assert_eq!(daemon.old_flash_surfaces, [surfaces[2]]);
+        let _ = daemon.update(Message::SurfaceOpened(surfaces[3]));
+        assert!(daemon.old_flash_surfaces.is_empty());
+    }
+
+    #[test]
+    fn a_shot_long_after_the_flash_keeps_its_surface() {
+        let mut daemon = boot(modules::classic_theme());
+        let flash = daemon.flash_surface;
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(5)) else {
+            return;
+        };
+        daemon.flash.trigger(long_ago);
+        assert_eq!(clear(&mut daemon).try_recv().ok(), Some(1));
+        assert_eq!(daemon.flash_surface, flash);
+    }
+
+    #[test]
+    fn no_flash_starts_while_another_picture_is_taken() {
+        let mut daemon = boot(modules::classic_theme());
+        let _taking = clear(&mut daemon);
+        shot_saved(&mut daemon, "/tmp/first.webp");
+        let now = Instant::now();
+        let fade = modules::flash::fade(&daemon.theme);
+        assert!(!daemon.flash.is_active(now, fade));
+    }
+
+    #[test]
+    fn a_new_shot_replaces_the_card_of_the_one_before() {
+        let mut daemon = boot(modules::classic_theme());
+        warn(&mut daemon);
+        shot_saved(&mut daemon, "/tmp/first.webp");
+        shot_saved(&mut daemon, "/tmp/second.webp");
+        assert_eq!(daemon.toasts.len(), 2, "the warning and one screenshot");
+        assert_eq!(daemon.toast_surface_count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_quit_refuses_the_shots_that_still_wait() {
+        let mut daemon = boot(modules::classic_theme());
+        let _ = daemon.update(Message::Shutdown(ShutdownReason::TrayQuit));
+        let refused = daemon.line.run(async { Ok(()) }).await;
+        assert_eq!(refused, Err("the daemon is shutting down".to_string()));
     }
 
     #[test]
