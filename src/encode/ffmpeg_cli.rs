@@ -6,7 +6,7 @@
 //! single libav symbol. Everything about *what* to spawn is in
 //! [`super`]'s pure tables; everything about *the world* is here.
 //!
-//! # Three things this file exists to get right
+//! # Four things this file exists to get right
 //!
 //! 1. **The stderr pipe must never fill.** A child whose stderr pipe is full
 //!    blocks in `write`, stops reading its own stdin, and the recording
@@ -23,14 +23,21 @@
 //!    pipe into a real error with the child's own last words, and `Drop`
 //!    kills and *waits* — a killed child that is never waited on is a zombie
 //!    (this repo has already accumulated some, from an unrelated path).
-//! 3. **The VAAPI device is discovered, never assumed.** See
+//! 3. **No wait on ffmpeg is unbounded.** A child can be alive and stuck (a
+//!    hung GPU, a stalled network share, a sound server that does not
+//!    answer), and whatever waits for it then holds up the stop, and every
+//!    later recording. Frames go through a non-blocking pipe, short questions
+//!    through [`output_bounded`], and a kill through [`kill_bounded`].
+//! 4. **The VAAPI device is discovered, never assumed.** See
 //!    [`choose_encoder`] and CAPTURE-RESEARCH D6's 2026-08-08 amendment.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -67,6 +74,37 @@ const FINISH_WAIT: Duration = Duration::from_secs(30);
 /// How long the SIGINT escalation gets before SIGKILL.
 const SIGINT_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the two short questions, `ffmpeg -version` and the audio device
+/// list, may take. Both answer in well under a second.
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How long [`FfmpegSink::write_video`] waits for ffmpeg. A parameter so tests
+/// do not have to sit through the real values.
+#[derive(Debug, Clone, Copy)]
+struct WriteLimits {
+    /// Time without a single byte taken before ffmpeg counts as stuck. Slow
+    /// is fine, however slow: any progress starts it again.
+    stall: Duration,
+    /// Time a frame still gets once a stop was requested. A working ffmpeg
+    /// takes a frame in milliseconds, and finishing it matters: on a screen
+    /// that rarely changes, the frame before it may be a minute old.
+    stop_grace: Duration,
+}
+
+const WRITE_LIMITS: WriteLimits = WriteLimits {
+    stall: Duration::from_secs(10),
+    stop_grace: Duration::from_secs(2),
+};
+
+/// How often a frame waiting for ffmpeg looks at the stop flag and the clock.
+/// It wakes at once when ffmpeg reads, so this delays no frame.
+const WRITE_POLL: Duration = Duration::from_millis(50);
+
+/// How long a killed child, and then its stderr, may take to go away. SIGKILL
+/// does not end a process stuck in the kernel (a hung GPU, a dead network
+/// share) until the kernel lets go of it.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
 /// Poll granularity for every bounded wait in this file.
 const WAIT_POLL: Duration = Duration::from_millis(25);
 
@@ -97,20 +135,31 @@ fn loglevel() -> String {
 /// "install ffmpeg" is strictly worse than never starting.
 pub fn ensure_ffmpeg_available() -> Result<(), EncodeError> {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    let available = *AVAILABLE.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    });
+    let available = match AVAILABLE.get() {
+        Some(known) => *known,
+        // No answer is an error for this caller only, never remembered: the
+        // next recording asks again.
+        None => {
+            let answer = ffmpeg_runs(Path::new("ffmpeg"), ANSWER_WAIT)?;
+            *AVAILABLE.get_or_init(|| answer)
+        }
+    };
     if available {
         Ok(())
     } else {
         Err(EncodeError::FfmpegMissing)
+    }
+}
+
+/// Does `program -version` succeed? An error means it did not answer in time.
+fn ffmpeg_runs(program: &Path, limit: Duration) -> Result<bool, EncodeError> {
+    match output_bounded(Command::new(program).arg("-version"), limit) {
+        Ok(Some((status, _))) => Ok(status.success()),
+        Ok(None) => Err(EncodeError::NotResponding {
+            doing: "reporting its version",
+            after: limit,
+        }),
+        Err(_) => Ok(false),
     }
 }
 
@@ -230,8 +279,7 @@ fn run_probe(device: &Path, encoder: VideoEncoder) -> bool {
                 device.display(),
                 PROBE_TIMEOUT
             );
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_bounded(child);
             false
         }
     }
@@ -288,6 +336,19 @@ pub struct FfmpegSink {
     tail: std::sync::Arc<Mutex<VecDeque<String>>>,
     path: PathBuf,
     frame_len: usize,
+    /// The recording's stop flag, read while a frame waits for ffmpeg.
+    stop: Arc<AtomicBool>,
+    limits: WriteLimits,
+    /// Why there is no more stdin, for every later call to repeat.
+    stalled: bool,
+    interrupted: bool,
+}
+
+/// Why [`FfmpegSink::write_frame`] did not get the whole frame across.
+enum WriteEnd {
+    Stopped,
+    Stalled,
+    Failed(std::io::Error),
 }
 
 impl FfmpegSink {
@@ -302,9 +363,25 @@ impl FfmpegSink {
     /// [`choose_encoder`] just before it) the first recording in a daemon's
     /// life also pays the device probe. Callers run both on tokio's blocking
     /// pool (`dbus::run_blocking`), never on the executor.
-    pub fn start(spec: &RecordSpec, choice: EncoderChoice) -> Result<Self, EncodeError> {
+    ///
+    /// `stop` is the recording's own stop flag. The sink only reads it, to
+    /// notice a stop while a frame is being written.
+    pub fn start(
+        spec: &RecordSpec,
+        choice: EncoderChoice,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, EncodeError> {
         ensure_ffmpeg_available()?;
+        Self::spawn(Path::new("ffmpeg"), spec, choice, stop, WRITE_LIMITS)
+    }
 
+    fn spawn(
+        program: &Path,
+        spec: &RecordSpec,
+        choice: EncoderChoice,
+        stop: Arc<AtomicBool>,
+        limits: WriteLimits,
+    ) -> Result<Self, EncodeError> {
         let args = ffmpeg_args(spec, &choice, &loglevel());
         eprintln!(
             "skuggsja: encode: ffmpeg {}",
@@ -314,14 +391,14 @@ impl FfmpegSink {
                 .join(" ")
         );
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = Command::new(program)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
+                if err.kind() == ErrorKind::NotFound {
                     EncodeError::FfmpegMissing
                 } else {
                     EncodeError::Spawn(err)
@@ -346,14 +423,23 @@ impl FfmpegSink {
             .spawn(move || drain_stderr(stderr, &drain_tail))
             .map_err(EncodeError::Spawn)?;
 
-        Ok(FfmpegSink {
+        let sink = FfmpegSink {
             child: Some(child),
             stdin: Some(stdin),
             stderr_drain: Some(stderr_drain),
             tail,
             path: spec.path.clone(),
             frame_len: spec.video.frame_len(),
-        })
+            stop,
+            limits,
+            stalled: false,
+            interrupted: false,
+        };
+        // Done on the finished sink, so an error here still kills the child.
+        if let Some(stdin) = &sink.stdin {
+            set_nonblocking(stdin.as_fd()).map_err(EncodeError::Spawn)?;
+        }
+        Ok(sink)
     }
 
     /// The last stderr lines seen so far.
@@ -373,20 +459,86 @@ impl FfmpegSink {
         }
     }
 
-    /// Join the stderr thread, which returns once ffmpeg closes the pipe.
-    /// Called only after the child has been reaped, so it cannot block.
-    fn join_drain(&mut self) {
-        if let Some(handle) = self.stderr_drain.take() {
-            let _ = handle.join();
+    /// The error for a sink that already lost its child or its stdin.
+    fn gone(&mut self) -> EncodeError {
+        if self.stalled {
+            return EncodeError::NotResponding {
+                doing: "reading a frame",
+                after: self.limits.stall,
+            };
         }
+        if self.interrupted {
+            return EncodeError::Interrupted;
+        }
+        let status = self
+            .child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten());
+        self.died(status)
+    }
+
+    /// Put one frame into the pipe, giving up when ffmpeg stops reading or
+    /// when a stop cannot wait any longer.
+    ///
+    /// The pipe holds 64 KiB and a frame can be 16 MB, so this waits for
+    /// ffmpeg many times per frame. stdin is non-blocking, which turns each of
+    /// those waits into one this loop controls.
+    fn write_frame(&mut self, mut rest: &[u8]) -> Result<(), WriteEnd> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(WriteEnd::Failed(ErrorKind::BrokenPipe.into()));
+        };
+        let mut progress = Instant::now();
+        let mut stop_seen: Option<Instant> = None;
+
+        while !rest.is_empty() {
+            match stdin.write(rest) {
+                Ok(0) => return Err(WriteEnd::Failed(ErrorKind::WriteZero.into())),
+                Ok(count) => {
+                    rest = rest.get(count..).unwrap_or_default();
+                    progress = Instant::now();
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Err(err) => return Err(WriteEnd::Failed(err)),
+            }
+
+            if self.stop.load(Ordering::Acquire) {
+                let seen = *stop_seen.get_or_insert_with(Instant::now);
+                if seen.elapsed() >= self.limits.stop_grace {
+                    return Err(WriteEnd::Stopped);
+                }
+            }
+            if progress.elapsed() >= self.limits.stall {
+                return Err(WriteEnd::Stalled);
+            }
+            wait_writable(stdin.as_fd(), WRITE_POLL).map_err(WriteEnd::Failed)?;
+        }
+        Ok(())
+    }
+
+    /// Join the stderr thread, which returns once every holder of the pipe is
+    /// gone. That is normally the child just reaped; a child that could not be
+    /// reaped still holds it, and then the thread is left to end by itself.
+    fn join_drain(&mut self) {
+        let Some(handle) = self.stderr_drain.take() else {
+            return;
+        };
+        let deadline = Instant::now() + KILL_WAIT;
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(WAIT_POLL);
+        }
+        let _ = handle.join();
     }
 
     /// Kill (SIGKILL) and reap. Infallible on purpose — everything that calls
     /// it is already handling some other failure.
     fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            kill_bounded(child);
         }
         self.join_drain();
     }
@@ -421,38 +573,47 @@ impl EncoderSink for FfmpegSink {
             ))));
         }
 
-        let Some(stdin) = self.stdin.as_mut() else {
-            let status = self
-                .child
-                .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten());
-            return Err(self.died(status));
+        if self.stdin.is_none() {
+            return Err(self.gone());
+        }
+
+        let Err(end) = self.write_frame(bytes) else {
+            return Ok(());
         };
 
-        match stdin.write_all(bytes) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                // A broken pipe means the child is gone; its own stderr says
-                // why (a full disk, a rejected format, a SIGKILL from
-                // somewhere else), and that is far more useful than "Broken
-                // pipe". Give it a moment to be reaped so the exit status is
-                // available.
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    let status = self
-                        .child
-                        .as_mut()
-                        .and_then(|child| wait_bounded(child, Duration::from_secs(2)));
-                    if status.is_some() {
-                        // Already reaped by `wait_bounded`.
-                        self.child = None;
-                        self.stdin = None;
-                        self.join_drain();
-                    }
-                    Err(self.died(status))
-                } else {
-                    Err(EncodeError::Write(err))
-                }
+        // Part of the frame may be in the pipe, so nothing may follow it:
+        // ffmpeg would read the next frame as the rest of this one. Closing
+        // the pipe makes that impossible, and ffmpeg drops the partial frame.
+        self.stdin = None;
+        match end {
+            WriteEnd::Stopped => {
+                self.interrupted = true;
+                Err(EncodeError::Interrupted)
             }
+            WriteEnd::Stalled => {
+                eprintln!("skuggsja: encode: ffmpeg stopped reading frames — killing it");
+                self.stalled = true;
+                self.kill_and_reap();
+                Err(self.gone())
+            }
+            // A broken pipe means the child is gone; its own stderr says
+            // why (a full disk, a rejected format, a SIGKILL from
+            // somewhere else), and that is far more useful than "Broken
+            // pipe". Give it a moment to be reaped so the exit status is
+            // available.
+            WriteEnd::Failed(err) if err.kind() == ErrorKind::BrokenPipe => {
+                let status = self
+                    .child
+                    .as_mut()
+                    .and_then(|child| wait_bounded(child, Duration::from_secs(2)));
+                if status.is_some() {
+                    // Already reaped by `wait_bounded`.
+                    self.child = None;
+                    self.join_drain();
+                }
+                Err(self.died(status))
+            }
+            WriteEnd::Failed(err) => Err(EncodeError::Write(err)),
         }
     }
 
@@ -483,7 +644,7 @@ impl EncoderSink for FfmpegSink {
             // The child already died and was reaped — `write_video`/
             // `poll_health` produced the real error; repeat it rather than
             // inventing a new one.
-            let err = self.died(None);
+            let err = self.gone();
             self.discard_if_empty();
             return Err(err);
         };
@@ -509,8 +670,7 @@ impl EncoderSink for FfmpegSink {
         // 4. Give up gracefully.
         if status.is_none() {
             eprintln!("skuggsja: encode: ffmpeg ignored SIGINT — killing it");
-            let _ = child.kill();
-            status = child.wait().ok();
+            status = kill_bounded(child);
         }
 
         self.join_drain();
@@ -616,6 +776,105 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     }
 }
 
+/// SIGKILL and reap, in bounded time. `None` means the kernel has not let go
+/// of the child yet; a thread then waits for it, so it leaves no zombie.
+fn kill_bounded(mut child: Child) -> Option<ExitStatus> {
+    let _ = child.kill();
+    let status = wait_bounded(&mut child, KILL_WAIT);
+    if status.is_none() {
+        eprintln!("skuggsja: encode: a killed ffmpeg has not exited yet — going on without it");
+        let _ = std::thread::Builder::new()
+            .name("ffmpeg-reap".to_string())
+            .spawn(move || child.wait());
+    }
+    status
+}
+
+/// Run a short command and return its exit status and stdout, or `None` when
+/// it did not finish within `limit` and was killed.
+///
+/// `Command::output()` with a time limit. stdout is read on a thread because
+/// a child that fills the pipe would otherwise never exit.
+pub(crate) fn output_bounded(
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<(ExitStatus, Vec<u8>)>> {
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        let reader = std::thread::Builder::new()
+            .name("ffmpeg-stdout".to_string())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let read = stdout.read_to_end(&mut bytes).map(|_| bytes);
+                // The receiver is gone when the limit passed first.
+                let _ = sender.send(read);
+            });
+        if let Err(err) = reader {
+            kill_bounded(child);
+            return Err(err);
+        }
+    }
+
+    let Some(status) = wait_bounded(&mut child, limit) else {
+        kill_bounded(child);
+        return Ok(None);
+    };
+    // The child is gone, so its output is complete, unless something it
+    // started still holds the pipe.
+    match receiver.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(WAIT_POLL),
+    ) {
+        Ok(bytes) => Ok(Some((status, bytes?))),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Make writes to `fd` return `WouldBlock` instead of waiting. This changes
+/// only our end of the pipe; ffmpeg's reads still block as usual.
+fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    // SAFETY: `fd` is open for the length of the borrow, and these two `fcntl`
+    // commands take and return plain integers.
+    let result = unsafe {
+        match libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) {
+            -1 => -1,
+            flags => libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
+        }
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wait until `fd` takes more bytes, its reader is gone, or `limit` passes.
+/// Which of the three it was shows in the next write.
+fn wait_writable(fd: BorrowedFd<'_>, limit: Duration) -> std::io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let millis = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `poll` is one valid `pollfd` that outlives the call, and the
+    // count says one.
+    if unsafe { libc::poll(&mut poll, 1, millis) } == -1 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// SIGINT to the child — ffmpeg's documented graceful stop.
 ///
 /// Teaching note: `std::process::Child` can only `kill()` (SIGKILL), which
@@ -680,6 +939,222 @@ mod tests {
         match std::env::var("MIDGARD_CAPTURE_FFMPEG_LOGLEVEL") {
             Ok(value) => assert_eq!(loglevel(), value),
             Err(_) => assert_eq!(loglevel(), "warning"),
+        }
+    }
+
+    // -- an ffmpeg that stops responding -------------------------------
+
+    /// Long enough to tell "gave up" from "waited for the fake to exit".
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    const TEST_LIMITS: WriteLimits = WriteLimits {
+        stall: Duration::from_millis(500),
+        stop_grace: Duration::from_millis(200),
+    };
+
+    /// 1 MiB a frame, so one never fits in the 64 KiB pipe.
+    const SIDE: u32 = 512;
+    const FRAME: usize = (SIDE * SIDE * 4) as usize;
+
+    /// Starts `body` as the recording's ffmpeg, writing to `dir/out.mkv`.
+    fn fake_sink(dir: &fakes::TempDir, body: &str, limits: WriteLimits) -> FfmpegSink {
+        let spec = RecordSpec {
+            video: super::super::VideoSpec::new(SIDE, SIDE),
+            audio: None,
+            preset: EncodePreset::Av1,
+            path: dir.path().join("out.mkv"),
+        };
+        let choice = EncoderChoice {
+            encoder: VideoEncoder::LibSvtAv1,
+            vaapi_device: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        FfmpegSink::spawn(&dir.program(body), &spec, choice, stop, limits).unwrap()
+    }
+
+    #[test]
+    fn a_frame_ffmpeg_never_reads_is_given_up_and_reported() {
+        let dir = fakes::TempDir::new("stall");
+        let mut sink = fake_sink(&dir, "exec sleep 20", TEST_LIMITS);
+
+        let started = Instant::now();
+        let err = sink.write_video(&vec![0; FRAME]).unwrap_err();
+
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+        assert!(sink.child.is_none(), "the stuck ffmpeg is gone");
+        // The finish path must be quick too, and name the same cause.
+        let err = Box::new(sink).finish().unwrap_err();
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+
+    #[test]
+    fn a_slow_ffmpeg_that_keeps_reading_is_left_alone() {
+        let dir = fakes::TempDir::new("slow");
+        // 16 pieces, 0.1 s apart: far longer than the limit in total.
+        let body = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do\n\
+                    head -c 65536 >/dev/null; sleep 0.1; done\nexec cat >/dev/null";
+        let limits = WriteLimits {
+            stall: Duration::from_secs(1),
+            ..TEST_LIMITS
+        };
+        let mut sink = fake_sink(&dir, body, limits);
+
+        let started = Instant::now();
+        sink.write_video(&vec![0; FRAME]).unwrap();
+        assert!(started.elapsed() > limits.stall, "the test proves nothing");
+    }
+
+    #[test]
+    fn a_stop_is_noticed_while_a_frame_is_being_written() {
+        let dir = fakes::TempDir::new("stop");
+        let limits = WriteLimits {
+            stall: Duration::from_secs(60),
+            ..TEST_LIMITS
+        };
+        let mut sink = fake_sink(&dir, "exec sleep 20", limits);
+        let stop = Arc::clone(&sink.stop);
+        let (frames_tx, frames) = std::sync::mpsc::channel();
+        let (_control_tx, control) = std::sync::mpsc::channel();
+        frames_tx
+            .send(crate::capture::screencast::VideoFrame {
+                width: SIDE,
+                height: SIDE,
+                bytes: vec![0; FRAME],
+                sequence: 0,
+                captured_at: Instant::now(),
+            })
+            .unwrap();
+
+        let started = Instant::now();
+        let stopper = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Release);
+            }
+        });
+        let outcome = crate::modules::recorder::pump_frames(
+            &frames,
+            &control,
+            &mut sink,
+            &stop,
+            &std::sync::atomic::AtomicU64::new(0),
+            &super::super::NegotiatedGuard::new(super::super::VideoSpec::new(SIDE, SIDE)),
+            None,
+        );
+        stopper.join().unwrap();
+
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert_eq!(
+            outcome,
+            crate::modules::recorder::PumpOutcome::StopRequested
+        );
+    }
+
+    #[test]
+    fn a_frame_cut_short_is_the_last_thing_ffmpeg_gets() {
+        let dir = fakes::TempDir::new("cut");
+        // Takes one frame, stalls past the stop, then reads all there is.
+        let body =
+            format!("for out; do :; done\nhead -c {FRAME} >\"$out\"\nsleep 1\nexec cat >>\"$out\"");
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.write_video(&vec![1; FRAME]).unwrap();
+        sink.stop.store(true, Ordering::Release);
+
+        let cut = sink.write_video(&vec![2; FRAME]).unwrap_err();
+        assert!(matches!(cut, EncodeError::Interrupted), "{cut}");
+        let refused = sink.write_video(&vec![3; FRAME]).unwrap_err();
+        assert!(matches!(refused, EncodeError::Interrupted), "{refused}");
+
+        let path = Box::new(sink).finish().unwrap();
+        let taken = std::fs::read(path).unwrap();
+        assert!(taken.len() > FRAME && taken.len() < 2 * FRAME);
+        assert!(!taken.contains(&3), "a frame followed the cut one");
+    }
+
+    #[test]
+    fn a_stop_still_lets_a_working_ffmpeg_have_the_closing_frame() {
+        let dir = fakes::TempDir::new("closing");
+        let body = "for out; do :; done\nexec cat >\"$out\"";
+        let limits = WriteLimits {
+            stop_grace: Duration::from_secs(5),
+            ..TEST_LIMITS
+        };
+        let mut sink = fake_sink(&dir, body, limits);
+        sink.stop.store(true, Ordering::Release);
+
+        sink.write_video(&vec![1; FRAME]).unwrap();
+
+        let path = Box::new(sink).finish().unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), FRAME as u64);
+    }
+
+    #[test]
+    fn a_version_question_without_an_answer_is_not_a_missing_ffmpeg() {
+        let dir = fakes::TempDir::new("version");
+        let limit = Duration::from_millis(300);
+
+        let started = Instant::now();
+        let err = ffmpeg_runs(&dir.program("exec sleep 20"), limit).unwrap_err();
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+
+        // The same check once ffmpeg answers again, or is not there at all.
+        assert!(ffmpeg_runs(&dir.program("exit 0"), PROMPT).unwrap());
+        assert!(!ffmpeg_runs(&dir.path().join("nothing"), PROMPT).unwrap());
+    }
+}
+
+/// Programs that stand in for ffmpeg, for tests here and in `audio`.
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// A directory of its own, removed when the test ends.
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("skuggsja-ffmpeg-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+
+        /// An executable shell script with `body`.
+        ///
+        /// Written by a child process, not by this one: another test's `fork`
+        /// could inherit a descriptor still open for writing, and running the
+        /// script would then fail with "Text file busy".
+        pub(crate) fn program(&self, body: &str) -> PathBuf {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = self
+                .0
+                .join(format!("fake-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            let status = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"printf '#!/bin/sh\n%s\n' "$1" >"$2" && chmod +x "$2""#,
+                ])
+                .args(["sh", body])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 }

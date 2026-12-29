@@ -806,6 +806,17 @@ pub enum EncodeError {
         code: Option<i32>,
         tail: Vec<String>,
     },
+    /// The child is alive but stopped doing its work: it took no video, or
+    /// did not answer a question, for `after`. It has been killed.
+    NotResponding {
+        /// What it was asked to do, as in "while <doing>".
+        doing: &'static str,
+        after: std::time::Duration,
+    },
+    /// A stop request ended the frame being written before the child had
+    /// taken all of it. Not a failure of the encoder: the recording ends with
+    /// the last complete frame.
+    Interrupted,
     /// Writing a frame to the child's stdin failed for a reason other than
     /// the child being gone.
     Write(std::io::Error),
@@ -867,6 +878,16 @@ impl fmt::Display for EncodeError {
                      but the file was never finalized"
                 ),
             },
+            EncodeError::NotResponding { doing, after } => write!(
+                f,
+                "ffmpeg stopped responding while {doing} (no progress for {:.0} s) and was \
+                 stopped",
+                after.as_secs_f64()
+            ),
+            EncodeError::Interrupted => write!(
+                f,
+                "the recording was stopped before ffmpeg had taken the whole frame"
+            ),
             EncodeError::Write(err) => write!(f, "could not feed a frame to ffmpeg: {err}"),
             EncodeError::EmptyOutput(path) => write!(
                 f,
@@ -911,6 +932,11 @@ pub trait EncoderSink: Send {
     /// [`VideoSpec::frame_len`]; a caller that cannot guarantee that must
     /// check first (the pump does), because a short write silently desyncs
     /// every subsequent frame rather than failing.
+    ///
+    /// Must return in bounded time, whatever the encoder does: the recorder
+    /// cannot stop, or start again, while a write is still waiting. After an
+    /// error that left a frame incomplete, every later call must fail too: the
+    /// next frame's bytes would be read as the rest of the cut one.
     fn write_video(&mut self, bytes: &[u8]) -> Result<(), EncodeError>;
 
     /// Cheap liveness check — has the child died since the last write? Called
