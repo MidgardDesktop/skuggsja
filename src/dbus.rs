@@ -1101,6 +1101,7 @@ impl CaptureService {
         let output_dir = options.output_dir.clone();
         let audio_spec = audio.spec.clone();
         let sink_stop = Arc::clone(stop);
+        let finishing = lock_recorder(&self.recorder).finishing();
         let sink = run_blocking(move || {
             let path =
                 crate::storage::allocate_recording_path(output_dir.as_deref(), preset.extension())
@@ -1114,7 +1115,7 @@ impl CaptureService {
             let choice = ffmpeg_cli::choose_encoder(preset, vaapi_device.as_deref())
                 .map_err(|err| err.to_string())?;
             let mut sink: Box<dyn EncoderSink> = Box::new(
-                ffmpeg_cli::FfmpegSink::start(&spec, choice, sink_stop)
+                ffmpeg_cli::FfmpegSink::start(&spec, choice, sink_stop, finishing)
                     .map_err(|err| err.to_string())?,
             );
             // The frame that was waited for in step 4 is the recording's

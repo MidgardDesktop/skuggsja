@@ -805,10 +805,14 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     iced's runtime waits without a limit for running `spawn_blocking` work, and
     a surface that is still mapped then keeps the keyboard.
   - **The clock is a thread, and it ends the process with `_exit`.** It allows
-    5 s, or, while a recording is being saved, 15 s in which no ffmpeg child
-    reads or writes (`/proc/<pid>/io`). A file that is still being written has
-    no limit. It kills what is left of ffmpeg first, and no other child: app
-    windows outlive the daemon.
+    5 s, or, while a recording is being saved, `ffmpeg_cli::STUCK_LIMIT` + 5 s
+    (24 s) without a sign of life from the encoder. Only
+    `FfmpegSink::wait_for_finish` decides what a sign of life is; it reports
+    each one through `encode::Heartbeat`, and the clock only counts them. So a
+    quit never gives up on a file before the encoder does, including after the
+    encoder's own 5 min limit on a file that does not change. The clock kills
+    what is left of ffmpeg first, and no other child: app windows outlive the
+    daemon.
   - **A recording is over when it is announced, not when the phase is `Idle`**:
     `RecorderState::is_settled` also covers the D-Bus signal and the reply to a
     waiting stop.

@@ -21,22 +21,23 @@ use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
 
 use crate::dbus::{lock_recorder, stop_for_quit, SharedRecorder};
+use crate::encode::ffmpeg_cli::STUCK_LIMIT;
 use crate::shutter::CLEAR_LIMIT;
 
 /// How long a quit may take. A parameter so the tests do not have to wait.
 #[derive(Debug, Clone, Copy)]
-struct Limits {
-    /// While a recording is being saved: the time in which ffmpeg neither read
-    /// nor wrote anything. There is no limit on a file that is still being
-    /// written. Long enough for the encoder's own, gentler limits to come
-    /// first (`encode::ffmpeg_cli`).
-    recording: Duration,
+pub(crate) struct Limits {
+    /// While a recording is being saved: the time without a sign of life from
+    /// the encoder. What counts as one is the encoder's decision alone.
+    pub(crate) recording: Duration,
     /// For everything else, such as a screenshot that is still being encoded.
-    other: Duration,
+    pub(crate) other: Duration,
 }
 
 const LIMITS: Limits = Limits {
-    recording: Duration::from_secs(15),
+    // The encoder's own limits come first: they end a stuck ffmpeg more gently
+    // and report the failure. The rest is time for that report.
+    recording: STUCK_LIMIT.saturating_add(Duration::from_secs(5)),
     other: Duration::from_secs(5),
 };
 
@@ -85,32 +86,24 @@ pub(crate) async fn finished(recorder: SharedRecorder, mut surfaces: mpsc::Recei
 
 /// What the clock looks at. Any difference between two looks is progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Activity {
-    recording: bool,
-    /// The I/O counters of each ffmpeg.
-    encoders: Vec<(libc::pid_t, String)>,
+pub(crate) struct Activity {
+    pub(crate) recording: bool,
+    /// `encode::Heartbeat::count` of the encoder.
+    pub(crate) finishing: u64,
 }
 
 impl Activity {
     fn now(recorder: &SharedRecorder) -> Self {
-        let recording = !lock_recorder(recorder).is_settled();
-        let encoders = if recording {
-            children_named("ffmpeg")
-                .into_iter()
-                .map(|child| (child.0, child.io_counters()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let state = lock_recorder(recorder);
         Self {
-            recording,
-            encoders,
+            recording: !state.is_settled(),
+            finishing: state.finishing().count(),
         }
     }
 }
 
 /// Return once `look` has shown the same thing for the limit that applies.
-fn wait_while_moving(limits: Limits, mut look: impl FnMut() -> Activity) {
+pub(crate) fn wait_while_moving(limits: Limits, mut look: impl FnMut() -> Activity) {
     let mut seen = look();
     let mut since = Instant::now();
     loop {
@@ -136,11 +129,6 @@ fn wait_while_moving(limits: Limits, mut look: impl FnMut() -> Activity) {
 struct ChildProcess(libc::pid_t);
 
 impl ChildProcess {
-    /// Empty when the kernel will not say, which counts as no progress.
-    fn io_counters(self) -> String {
-        std::fs::read_to_string(format!("/proc/{}/io", self.0)).unwrap_or_default()
-    }
-
     fn kill(self) {
         // SAFETY: `kill` takes plain integers. The process was a child of ours
         // a moment ago.
@@ -195,10 +183,10 @@ mod tests {
         other: Duration::from_millis(50),
     };
 
-    fn activity(recording: bool, counter: u32) -> Activity {
+    fn activity(recording: bool, finishing: u64) -> Activity {
         Activity {
             recording,
-            encoders: vec![(1, counter.to_string())],
+            finishing,
         }
     }
 
@@ -248,7 +236,6 @@ mod tests {
         }
         let found = children_named(name);
         assert_eq!(found, [ChildProcess(pid)]);
-        assert!(!found[0].io_counters().is_empty());
         assert!(children_named("no-such-program").is_empty());
 
         found[0].kill();

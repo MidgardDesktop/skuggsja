@@ -55,7 +55,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capture::screencast::{CastControl, VideoFrame};
-use crate::encode::{EncodeError, EncoderSink, NegotiatedGuard};
+use crate::encode::{EncodeError, EncoderSink, Heartbeat, NegotiatedGuard};
 
 /// How long the pump parks on the frame channel before waking to re-check the
 /// stop flag and the encoder's health.
@@ -175,6 +175,9 @@ pub struct RecorderState<H> {
     last_error: Option<String>,
     /// Set once, by a quit: [`Self::begin_start`] refuses from then on.
     quitting: bool,
+    /// Beats while a finished recording is written out. One for all of them,
+    /// because only one is ever finishing.
+    finishing: Heartbeat,
     /// Recordings that have ended but whose result is still being sent out.
     unannounced: usize,
 }
@@ -188,6 +191,7 @@ impl<H> Default for RecorderState<H> {
             started_at: None,
             last_error: None,
             quitting: false,
+            finishing: Heartbeat::default(),
             unannounced: 0,
         }
     }
@@ -250,6 +254,11 @@ impl<H> RecorderState<H> {
     /// on. The start sequence hands it to everything that can block.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
+    }
+
+    /// Where the encoder reports that it is still getting the file finished.
+    pub fn finishing(&self) -> Heartbeat {
+        self.finishing.clone()
     }
 
     /// Starting → Recording (or straight to Stopping if a stop arrived while
