@@ -63,6 +63,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +108,8 @@ pub enum StorageError {
     NoFreeFilename(PathBuf),
     /// libwebp or the PNG encoder refused the frame.
     Encode(String),
+    /// A saved capture holds no data, which a save killed part way can leave.
+    Empty(PathBuf),
 }
 
 impl fmt::Display for StorageError {
@@ -128,6 +131,7 @@ impl fmt::Display for StorageError {
                 dir.display()
             ),
             StorageError::Encode(err) => write!(f, "could not encode the capture: {err}"),
+            StorageError::Empty(path) => write!(f, "{} is empty", path.display()),
         }
     }
 }
@@ -943,10 +947,10 @@ pub fn run_clipboard_serve(mime: &str) -> Result<(), io::Error> {
 /// | `scale`  | number          | physical pixels per logical pixel on the source output (`1.5` on a fractionally-scaled laptop panel). Stage 16 needs it to show a capture at its intended size. |
 /// | `bytes`  | integer         | size of `path` on disk.                         |
 ///
-/// A reader must **ignore unknown keys** and **skip lines it cannot parse**
-/// (a line half-written by a machine that lost power is the expected
-/// failure, and it is always the last one). That rule is what lets later
-/// stages add keys without a migration.
+/// A reader must **ignore unknown keys** and **skip lines it cannot parse**,
+/// one line at a time: a damaged line (a row half-written by a machine that
+/// lost power, a byte that is not UTF-8) costs only itself. That rule is also
+/// what lets later stages add keys without a migration.
 // No `Eq`: `scale` is an `f64` (see `capture::Frame`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
@@ -1001,18 +1005,32 @@ fn append_history(path: &Path, entry: &HistoryEntry) -> Result<(), io::Error> {
 
 /// Appends one already-serialized line (plus its newline).
 ///
-/// Opened with `append(true)`, which on Linux makes each `write` atomic with
-/// respect to other appenders for writes under `PIPE_BUF` — the daemon and a
-/// concurrent `--no-daemon` CLI run can therefore both append without
-/// interleaving each other's lines. Long paths can exceed that, which is why
-/// readers are told to skip unparseable lines.
+/// The daemon and `--no-daemon` shots are separate processes, so writers are
+/// serialized with a lock on the file itself, released when it is closed.
+/// Under the lock, a last row that was cut short is ended first, so that it
+/// does not swallow the new one.
 fn append_history_line(path: &Path, line: &str) -> Result<(), io::Error> {
     let mut file = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")
+    // Some filesystems cannot lock. The row is still worth writing there, and
+    // it goes out in one write to a file opened for appending.
+    let _ = file.lock();
+
+    let mut row = Vec::with_capacity(line.len() + 2);
+    let length = file.metadata()?.len();
+    if length > 0 {
+        let mut last = [0];
+        file.read_exact_at(&mut last, length - 1)?;
+        if last != *b"\n" {
+            row.push(b'\n');
+        }
+    }
+    row.extend_from_slice(line.as_bytes());
+    row.push(b'\n');
+    file.write_all(&row)
 }
 
 /// Serializes one entry. Pure, so the format itself is unit-tested without
@@ -1056,31 +1074,27 @@ fn history_line(entry: &HistoryEntry) -> String {
 /// for "newest first" display, keeping this function's contract "the file,
 /// faithfully" rather than baking in a display order.
 ///
-/// **Best-effort, matching every other reader in this module**: a missing
-/// file (no history yet, or `history` was never written for lack of a data
-/// directory — see [`save_capture_indexing_to`]) is not an error, just an
-/// empty history — `Vec::new()`. A line that fails to parse is *skipped*,
-/// per [`HistoryEntry`]'s own documented reader contract ("a line half-
-/// written by a machine that lost power is the expected failure, and it is
-/// always the last one"); this function does not distinguish "skipped a bad
-/// line" from "the file just doesn't have one" in its return value, because
-/// nothing downstream needs to know which — a corrupt trailing line and a
-/// pristine file both mean "here is everything readable".
-pub fn read_history_entries(path: &Path) -> Vec<HistoryEntry> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    parse_history_lines(&text)
+/// Only a missing file is an empty history. Any other failure to read is
+/// returned, so the library can say so instead of looking empty. A line that
+/// fails to parse is *skipped*, per [`HistoryEntry`]'s documented reader
+/// contract, and every other row is still returned.
+pub fn read_history_entries(path: &Path) -> io::Result<Vec<HistoryEntry>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(parse_history_lines(&bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
-/// The testable core of [`read_history_entries`]: the same parse, over text
-/// already in memory rather than read from a path — so a fixture string
-/// (including deliberately malformed lines) exercises the parser without
-/// touching the filesystem, the same split every other pure/impure pair in
-/// this module uses.
-fn parse_history_lines(text: &str) -> Vec<HistoryEntry> {
-    text.lines().filter_map(parse_history_line).collect()
+/// The testable core of [`read_history_entries`]: the same parse, over bytes
+/// already in memory. Each line is decoded on its own, so bytes that are not
+/// UTF-8 spoil only the line they are in.
+fn parse_history_lines(bytes: &[u8]) -> Vec<HistoryEntry> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(parse_history_line)
+        .collect()
 }
 
 /// One line to one [`HistoryEntry`], or `None` if the line is blank, isn't
@@ -1885,7 +1899,7 @@ mod tests {
             scale: 1.5,
             bytes: 12_345,
         };
-        let parsed = parse_history_lines(&history_line(&entry));
+        let parsed = parse_history_lines(history_line(&entry).as_bytes());
         assert_eq!(parsed, vec![entry]);
     }
 
@@ -1911,7 +1925,7 @@ mod tests {
         // Line 1: blank. Line 3: garbage. Line 4: valid JSON, missing keys.
         // Line 5: an unknown `kind` — outside the closed enum, so it must be
         // dropped too, per `static_kind`'s doc comment.
-        let parsed = parse_history_lines(&text);
+        let parsed = parse_history_lines(text.as_bytes());
         assert_eq!(parsed, vec![good]);
     }
 
@@ -1919,7 +1933,7 @@ mod tests {
     fn read_history_entries_on_a_missing_file_is_an_empty_history_not_an_error() {
         let dir = TempDir::new("history-missing");
         let path = dir.path().join("does-not-exist.jsonl");
-        assert_eq!(read_history_entries(&path), Vec::new());
+        assert_eq!(read_history_entries(&path).expect("read"), Vec::new());
     }
 
     #[test]
@@ -1952,6 +1966,112 @@ mod tests {
         append_history(&path, &first).expect("append");
         append_history(&path, &second).expect("append");
 
-        assert_eq!(read_history_entries(&path), vec![first, second]);
+        assert_eq!(
+            read_history_entries(&path).expect("read"),
+            vec![first, second]
+        );
+    }
+
+    // -- history index — damage ----------------------------------------------
+
+    fn numbered_entry(unix: i64) -> HistoryEntry {
+        HistoryEntry {
+            unix,
+            path: PathBuf::from(format!("/tmp/Screenshot_{unix}.webp")),
+            png_sidecar: None,
+            kind: "fullscreen",
+            format: "webp",
+            width: 1,
+            height: 1,
+            scale: 1.0,
+            bytes: 1,
+        }
+    }
+
+    fn readable_rows(path: &Path) -> Vec<i64> {
+        read_history_entries(path)
+            .expect("read")
+            .iter()
+            .map(|entry| entry.unix)
+            .collect()
+    }
+
+    #[test]
+    fn one_byte_that_is_not_utf8_costs_only_its_own_row() {
+        let dir = TempDir::new("history-bad-byte");
+        let path = dir.path().join("history.jsonl");
+        for unix in 0..500 {
+            append_history(&path, &numbered_entry(unix)).expect("append");
+        }
+        let mut bytes = fs::read(&path).expect("read back");
+        let middle = bytes.len() / 2;
+        bytes[middle] = 0xff;
+        fs::write(&path, &bytes).expect("damage");
+        assert_eq!(readable_rows(&path).len(), 499);
+
+        for unix in 500..503 {
+            append_history(&path, &numbered_entry(unix)).expect("append");
+        }
+        assert_eq!(readable_rows(&path).len(), 502);
+    }
+
+    #[test]
+    fn a_row_cut_short_does_not_take_the_next_row_with_it() {
+        let dir = TempDir::new("history-cut-short");
+        let path = dir.path().join("history.jsonl");
+        for unix in 1..=3 {
+            append_history(&path, &numbered_entry(unix)).expect("append");
+        }
+        let bytes = fs::read(&path).expect("read back");
+        fs::write(&path, &bytes[..bytes.len() - 20]).expect("cut short");
+
+        for unix in 4..=5 {
+            append_history(&path, &numbered_entry(unix)).expect("append");
+        }
+        assert_eq!(readable_rows(&path), vec![1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn a_row_cut_inside_a_character_costs_only_that_row() {
+        let dir = TempDir::new("history-cut-character");
+        let path = dir.path().join("history.jsonl");
+        append_history(&path, &numbered_entry(1)).expect("append");
+        let mut bytes = fs::read(&path).expect("read back");
+        // The first byte of a two-byte character, and nothing after it.
+        bytes.extend_from_slice(b"{\"path\":\"/tmp/\xc3");
+        fs::write(&path, &bytes).expect("cut short");
+
+        assert_eq!(readable_rows(&path), vec![1]);
+        append_history(&path, &numbered_entry(2)).expect("append");
+        assert_eq!(readable_rows(&path), vec![1, 2]);
+    }
+
+    #[test]
+    fn rows_added_by_eight_writers_at_once_are_all_readable() {
+        let dir = TempDir::new("history-writers");
+        let path = dir.path().join("history.jsonl");
+
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for row in 0..500 {
+                        append_history(path, &numbered_entry(writer * 500 + row)).expect("append");
+                    }
+                });
+            }
+        });
+
+        let mut rows = readable_rows(&path);
+        rows.sort_unstable();
+        assert_eq!(rows, (0..4000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_is_an_error_not_an_empty_history() {
+        // A directory where the file should be: it exists and cannot be read,
+        // whoever runs the test.
+        let dir = TempDir::new("history-unreadable");
+        assert!(read_history_entries(dir.path()).is_err());
     }
 }

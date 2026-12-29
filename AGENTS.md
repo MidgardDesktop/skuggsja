@@ -1402,7 +1402,10 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   `$XDG_DATA_HOME/saola/capture/history.jsonl` (default
   `~/.local/share/saola/capture/history.jsonl`), one object per line with
   `v/unix/path/png?/kind/format/width/height/scale/bytes` — readers must
-  ignore unknown keys and skip unparseable lines. Full spec on
+  ignore unknown keys and skip unparseable lines, decoding one line at a
+  time; only a missing index is an empty history, and any other read error is
+  shown in the library. A writer locks the file (several processes append)
+  and ends a cut-short last row before adding its own. Full spec on
   `storage::HistoryEntry`; `storage::read_history_entries` (Stage 16) is the
   one reader, and `modules::history` is its consumer. Clipboard and
   index failures **warn and continue** — the file is already on disk.
