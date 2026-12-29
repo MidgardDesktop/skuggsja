@@ -55,7 +55,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capture::screencast::{CastControl, VideoFrame};
-use crate::encode::{EncodeError, EncoderSink, NegotiatedGuard};
+use crate::encode::{EncodeError, EncoderSink, Heartbeat, NegotiatedGuard};
 
 /// How long the pump parks on the frame channel before waking to re-check the
 /// stop flag and the encoder's health.
@@ -103,6 +103,8 @@ pub enum RecorderError {
     NotRecording,
     /// `StopRecording` twice.
     AlreadyStopping,
+    /// The daemon is quitting and takes no new recording.
+    Quitting,
 }
 
 impl std::fmt::Display for RecorderError {
@@ -116,6 +118,7 @@ impl std::fmt::Display for RecorderError {
             RecorderError::AlreadyStopping => {
                 write!(f, "the recording is already stopping")
             }
+            RecorderError::Quitting => write!(f, "the daemon is shutting down"),
         }
     }
 }
@@ -170,6 +173,13 @@ pub struct RecorderState<H> {
     /// encoder death can report what actually happened rather than a bare
     /// "nothing is recording".
     last_error: Option<String>,
+    /// Set once, by a quit: [`Self::begin_start`] refuses from then on.
+    quitting: bool,
+    /// Beats while a finished recording is written out. One for all of them,
+    /// because only one is ever finishing.
+    finishing: Heartbeat,
+    /// Recordings that have ended but whose result is still being sent out.
+    unannounced: usize,
 }
 
 impl<H> Default for RecorderState<H> {
@@ -180,6 +190,9 @@ impl<H> Default for RecorderState<H> {
             stop: Arc::default(),
             started_at: None,
             last_error: None,
+            quitting: false,
+            finishing: Heartbeat::default(),
+            unannounced: 0,
         }
     }
 }
@@ -222,6 +235,9 @@ impl<H> RecorderState<H> {
     /// and it is taken **before** any of the slow work (session, PipeWire,
     /// ffmpeg) begins, so two `record start`s racing cannot both get past it.
     pub fn begin_start(&mut self, now: Instant) -> Result<(), RecorderError> {
+        if self.quitting {
+            return Err(RecorderError::Quitting);
+        }
         if self.phase != Phase::Idle {
             return Err(RecorderError::AlreadyRecording);
         }
@@ -238,6 +254,11 @@ impl<H> RecorderState<H> {
     /// on. The start sequence hands it to everything that can block.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
+    }
+
+    /// Where the encoder reports that it is still getting the file finished.
+    pub fn finishing(&self) -> Heartbeat {
+        self.finishing.clone()
     }
 
     /// Starting → Recording (or straight to Stopping if a stop arrived while
@@ -305,6 +326,28 @@ impl<H> RecorderState<H> {
             self.last_error = Some(why);
         }
         self.active.take()
+    }
+
+    /// Refuse every new recording from now on; the daemon is quitting.
+    pub fn refuse_starts(&mut self) {
+        self.quitting = true;
+    }
+
+    /// The result of a finished recording is about to be sent out. Call it
+    /// under the same lock as [`Self::finished`], so a quit never sees the gap
+    /// between the two, and [`Self::announced`] afterwards.
+    pub fn announcing(&mut self) {
+        self.unannounced += 1;
+    }
+
+    /// Everyone who should hear of the result has been told.
+    pub fn announced(&mut self) {
+        self.unannounced = self.unannounced.saturating_sub(1);
+    }
+
+    /// Nothing is recording and every result is out, so the process may end.
+    pub fn is_settled(&self) -> bool {
+        !self.is_active() && self.unannounced == 0
     }
 }
 
@@ -611,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_lets_the_recording_end_and_refuses_the_next() {
+        let mut recorder = state();
+        assert!(recorder.is_settled());
+        recorder.begin_start(Instant::now()).unwrap();
+        recorder.started(1);
+        recorder.refuse_starts();
+        assert!(!recorder.is_settled());
+
+        recorder.finished(Ok(()));
+        recorder.announcing();
+        assert!(!recorder.is_active());
+        assert!(!recorder.is_settled(), "nobody has been told yet");
+        recorder.announced();
+        assert!(recorder.is_settled());
+        assert_eq!(
+            recorder.begin_start(Instant::now()),
+            Err(RecorderError::Quitting)
+        );
+    }
+
+    #[test]
     fn a_failed_start_returns_to_idle_and_remembers_why() {
         let mut recorder = state();
         recorder.begin_start(Instant::now()).unwrap();
@@ -690,6 +754,7 @@ mod tests {
             RecorderError::AlreadyRecording,
             RecorderError::NotRecording,
             RecorderError::AlreadyStopping,
+            RecorderError::Quitting,
         ] {
             let message = err.to_string();
             assert!(!message.is_empty(), "{err:?}");

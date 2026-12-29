@@ -40,6 +40,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::config::VideoPreset;
 
@@ -920,6 +922,24 @@ impl std::error::Error for EncodeError {}
 // ---------------------------------------------------------------------
 // The trait
 // ---------------------------------------------------------------------
+
+/// Counts the signs of life of an encoder that is finishing a file.
+///
+/// The sink is the only one that decides what a sign of life is, and beats
+/// each time it sees one. Whoever else has to know whether the file is still
+/// coming along (`shutdown`) looks at whether the count moves.
+#[derive(Debug, Clone, Default)]
+pub struct Heartbeat(Arc<AtomicU64>);
+
+impl Heartbeat {
+    pub fn beat(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// A live encoder, from the first frame to the finished file.
 ///
