@@ -410,6 +410,11 @@ tokio = { version = "1", default-features = false, features = [
 #   load-bearing, not a nice-to-have.
 cosmic-text = "0.15"
 
+[dev-dependencies]
+# `test-util` is tokio's paused clock: the tests of `shutter` wait out hour-long
+# or many delays without waiting. No new crate, and not in the built program.
+tokio = { version = "1", default-features = false, features = ["test-util"] }
+
 # Teaching note, 2026-08-08 (found while debugging a "4-second screenshot"):
 # why dependencies are optimized even in dev builds.
 #

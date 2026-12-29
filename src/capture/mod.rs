@@ -590,17 +590,93 @@ pub trait CaptureBackend {
     fn capture_window(&self, window: WindowRef, cursor: bool) -> Result<Frame, CaptureError>;
 }
 
-/// Runs the capture half of one `shot` invocation: honour `--delay`, pick
-/// the target, and hand back the pixels. Saving, encoding, the clipboard and
-/// the history index are `storage.rs`'s half — see
+/// What one shot will take a picture of, settled by [`resolve_target`]
+/// **before** any `--delay` starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotTarget {
+    /// Whichever output has the focus when the picture is taken.
+    FocusedOutput,
+    /// A desktop-logical rectangle.
+    Region(LogicalRect),
+    /// One window.
+    Window(WindowRef),
+}
+
+/// Decides what `options` asks for a picture of.
+///
+/// Called before the delay, for two reasons. A request that can only fail
+/// (a region with no rectangle, no focused window) fails at once instead of
+/// after the wait. And a bare `--window` means the window that had the focus
+/// when the user asked, not the one that has it when the delay is over.
+pub fn resolve_target(
+    backend: &dyn CaptureBackend,
+    options: &CaptureOptions,
+) -> Result<ShotTarget, CaptureError> {
+    match options.kind {
+        ShotKind::Fullscreen => Ok(ShotTarget::FocusedOutput),
+        ShotKind::Region => match options.geometry {
+            Some(geometry) => Ok(ShotTarget::Region(LogicalRect {
+                x: geometry.x,
+                y: geometry.y,
+                width: geometry.width,
+                height: geometry.height,
+            })),
+            // Reachable only from `--no-daemon`: the daemon answers an
+            // interactive `--region` with its selection overlay
+            // (`dbus::CaptureService::interactive_region`). A `--no-daemon`
+            // process maps no surfaces, by design, so the actionable answer
+            // is to name the two ways to get a region without an overlay.
+            None => Err(CaptureError::Unsupported(
+                "--region without --geometry needs the daemon's selection overlay, and \
+                 --no-daemon maps no surfaces — drop --no-daemon, or pass \
+                 --geometry WxH+X+Y",
+            )),
+        },
+        // `--window-id` (scriptable, mirrors `--geometry`) skips the
+        // focused-window lookup entirely; otherwise CAPTURE-RESEARCH D3's
+        // no-picker default applies — see `CaptureBackend::focused_window`'s
+        // doc comment.
+        ShotKind::Window => match options.window_id {
+            Some(id) => Ok(ShotTarget::Window(WindowRef(id))),
+            None => backend
+                .focused_window()?
+                .map(ShotTarget::Window)
+                .ok_or(CaptureError::NoFocusedWindow),
+        },
+    }
+}
+
+/// Takes the picture, now. **Never waits**: whoever calls this has already
+/// waited out the delay.
+pub fn capture_target(
+    backend: &dyn CaptureBackend,
+    target: ShotTarget,
+    options: &CaptureOptions,
+) -> Result<Frame, CaptureError> {
+    match target {
+        ShotTarget::FocusedOutput => {
+            let (frame, _output) = freeze_focused_output(backend, options)?;
+            Ok(frame)
+        }
+        ShotTarget::Region(region) => {
+            let outputs = backend.outputs()?;
+            let output = output_for_region(&outputs, region).ok_or(CaptureError::EmptyRegion)?;
+            backend.capture_region(&output.name, region, options.cursor)
+        }
+        ShotTarget::Window(window) => backend.capture_window(window, options.cursor),
+    }
+}
+
+/// The capture half of one in-process (`--no-daemon`) `shot`: settle the
+/// target, wait out `--delay`, and hand back the pixels. Saving, encoding,
+/// the clipboard and the history index are `storage.rs`'s half — see
 /// [`crate::storage::save_capture`].
 ///
-/// This is the **one** function both `shot` paths go through: the daemon's
-/// `Screenshot` D-Bus method and the in-process `--no-daemon` path (PLAN.md
-/// Stage 5, task 4: "the same library calls, no UI"). Keeping it here rather
-/// than duplicating the dispatch in `dbus.rs` and `main.rs` is what makes
-/// "both ways" actually mean the same thing rather than two implementations
-/// that drift.
+/// The daemon makes the same two library calls ([`resolve_target`], then
+/// [`capture_target`]) but puts its own wait between them
+/// (`shutter::take`): it must not hold a thread while it waits, and it has
+/// surfaces to take off the screen first. This process has neither problem,
+/// so sleeping is the right wait here — and only here.
 ///
 /// Taking `&dyn CaptureBackend` (rather than a generic parameter) is
 /// deliberate: it costs one vtable dispatch per screenshot — utterly
@@ -611,80 +687,11 @@ pub fn take_screenshot(
     backend: &dyn CaptureBackend,
     options: &CaptureOptions,
 ) -> Result<Frame, CaptureError> {
-    match options.kind {
-        // `freeze_focused_output` owns `--delay`/`delay` for this arm — see
-        // its own doc comment. It used to be honoured *again* here first
-        // (Stage 5/6/7's code), which meant every delayed `--fullscreen`
-        // slept twice: once in this function, once more inside
-        // `freeze_focused_output`. Stage 8 fixed it by giving delay exactly
-        // one owner per shot kind, this one included, rather than a
-        // blanket sleep at the top that some kinds needed and others
-        // (this one!) accidentally paid for twice.
-        ShotKind::Fullscreen => {
-            let (frame, _output) = freeze_focused_output(backend, options)?;
-            Ok(frame)
-        }
-        ShotKind::Region => {
-            let Some(geometry) = options.geometry else {
-                // Reachable only from `--no-daemon` as of Stage 7: the
-                // daemon intercepts an interactive `--region` *before* this
-                // function (`dbus::CaptureService::interactive_region`) and
-                // maps `modules::overlay` instead. A `--no-daemon` process
-                // has no iced event loop and maps no surfaces at all, by
-                // design — it is the scriptable path — so there is nothing
-                // for a later stage to "finish" here; the actionable answer
-                // is to name the two ways to get a region without an
-                // overlay. Checked *before* sleeping, unlike Stage 5-7's
-                // version of this function, which slept out the whole delay
-                // and then reported "can't do this" anyway.
-                return Err(CaptureError::Unsupported(
-                    "--region without --geometry needs the daemon's selection overlay, and \
-                     --no-daemon maps no surfaces — drop --no-daemon, or pass \
-                     --geometry WxH+X+Y",
-                ));
-            };
-            sleep_for_delay(options.delay);
-            let region = LogicalRect {
-                x: geometry.x,
-                y: geometry.y,
-                width: geometry.width,
-                height: geometry.height,
-            };
-            let outputs = backend.outputs()?;
-            let output = output_for_region(&outputs, region).ok_or(CaptureError::EmptyRegion)?;
-            backend.capture_region(&output.name, region, options.cursor)
-        }
-        ShotKind::Window => {
-            // `--window-id` (scriptable, mirrors `--geometry`) skips the
-            // focused-window lookup entirely; otherwise CAPTURE-RESEARCH
-            // D3's no-picker default applies — see
-            // `CaptureBackend::focused_window`'s doc comment.
-            let window = match options.window_id {
-                Some(id) => WindowRef(id),
-                None => backend
-                    .focused_window()?
-                    .ok_or(CaptureError::NoFocusedWindow)?,
-            };
-            sleep_for_delay(options.delay);
-            backend.capture_window(window, options.cursor)
-        }
+    let target = resolve_target(backend, options)?;
+    if options.delay > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(options.delay)));
     }
-}
-
-/// The one place `--delay`/`delay`'s whole-second sleep happens outside
-/// [`freeze_focused_output`] (which owns it for [`ShotKind::Fullscreen`],
-/// and for the interactive-region freeze `dbus.rs` calls directly). A shot
-/// kind that doesn't go through `freeze_focused_output` still owes its
-/// caller the delay it asked for — this is what [`take_screenshot`]'s
-/// `Region`-with-`--geometry` and `Window` arms call instead of
-/// reimplementing the same three lines, and it is called *after* each arm's
-/// own validation (a nonsense `--geometry`, no focused window), so a request
-/// that was always going to fail doesn't first make the caller wait out the
-/// whole delay to find that out.
-fn sleep_for_delay(delay: u32) {
-    if delay > 0 {
-        std::thread::sleep(std::time::Duration::from_secs(u64::from(delay)));
-    }
+    capture_target(backend, target, options)
 }
 
 /// Captures the **whole focused output**, and hands back the output it came
@@ -699,16 +706,15 @@ fn sleep_for_delay(delay: u32) {
 /// capture once the user confirms — [`crop_frozen_frame`] crops these very
 /// bytes.
 ///
-/// [`take_screenshot`]'s own `Fullscreen` arm is the same call, which is why
+/// [`capture_target`]'s own full-screen arm is the same call, which is why
 /// it lives here rather than in `dbus.rs`: a fullscreen shot and a region
 /// shot's freeze are literally the same operation, and keeping them one
-/// function is what stops the two from drifting (the `--delay` handling in
-/// particular).
+/// function is what stops the two from drifting. It does not look at
+/// `options.delay`: the caller has already waited.
 pub fn freeze_focused_output(
     backend: &dyn CaptureBackend,
     options: &CaptureOptions,
 ) -> Result<(Frame, OutputInfo), CaptureError> {
-    sleep_for_delay(options.delay);
     let output = backend.focused_output()?;
     let frame = backend.capture_output(&output.name, options.cursor)?;
     Ok((frame, output))
@@ -1200,6 +1206,58 @@ mod tests {
             backend.calls().is_empty(),
             "nothing should have been captured"
         );
+    }
+
+    /// The daemon calls the two halves itself, with its own wait in between,
+    /// so neither half may wait too: the delay would count twice.
+    #[test]
+    fn neither_half_of_a_capture_waits_out_the_delay() {
+        let backend = FakeBackend::single_output().with_focused_window(WindowRef(7));
+        let started = std::time::Instant::now();
+        for select in [
+            (|a: &mut ShotArgs| a.fullscreen = true) as fn(&mut ShotArgs),
+            |a| a.window = true,
+            |a| {
+                a.region = true;
+                a.geometry = Some("400x300+100+100".to_string());
+            },
+        ] {
+            let options = options(|a| {
+                select(a);
+                a.delay = Some(3);
+            });
+            let target = resolve_target(&backend, &options).expect("a valid request");
+            capture_target(&backend, target, &options).expect("the fake never fails");
+            freeze_focused_output(&backend, &options).expect("the fake never fails");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_in_process_capture_waits_out_the_delay_once() {
+        let backend = FakeBackend::single_output();
+        let options = options(|a| {
+            a.fullscreen = true;
+            a.delay = Some(1);
+        });
+        let started = std::time::Instant::now();
+        take_screenshot(&backend, &options).expect("the fake never fails");
+        let waited = started.elapsed();
+        assert!(waited >= std::time::Duration::from_secs(1), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    }
+
+    /// The focus may move during the delay; the request was about the window
+    /// that had it.
+    #[test]
+    fn the_target_window_is_the_one_focused_before_the_delay() {
+        let options = options(|a| a.window = true);
+        let before = FakeBackend::single_output().with_focused_window(WindowRef(7));
+        let target = resolve_target(&before, &options).expect("a window is focused");
+
+        let after = FakeBackend::single_output().with_focused_window(WindowRef(8));
+        capture_target(&after, target, &options).expect("the fake never fails");
+        assert_eq!(after.calls(), vec!["capture_window(7)".to_string()]);
     }
 
     // -- the region flow's two halves --------------------------------------

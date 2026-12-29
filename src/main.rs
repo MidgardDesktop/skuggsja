@@ -60,6 +60,7 @@ mod config;
 mod dbus;
 mod encode;
 mod modules;
+mod shutter;
 mod storage;
 
 use std::collections::HashMap;
@@ -735,6 +736,16 @@ struct Daemon {
     /// The countdown surface's Id, while one is mapped. Same role
     /// `overlay_surface`/`toast_surface` play for their own surfaces.
     countdown_surface: Option<window::Id>,
+    /// How many shots are taking their picture right now. While it is not
+    /// zero, no toast and no countdown is mapped. A number and not a flag,
+    /// because two shots can overlap and the first to finish must not put a
+    /// toast into the second one's picture.
+    captures: usize,
+    /// Surfaces this daemon asked to be removed and that are not destroyed
+    /// yet, with when it asked. See [`Daemon::clear_screen`].
+    closing: HashMap<window::Id, Instant>,
+    /// The shots waiting for `closing` to become empty.
+    awaiting_clear: Vec<mpsc::Sender<usize>>,
 }
 
 impl Daemon {
@@ -889,12 +900,20 @@ impl Daemon {
                 self.sync_toast_surface()
             }
             // Stage 8's delayed-capture countdown pill.
-            Message::CountdownStarted(seconds) => {
-                self.countdown.trigger(
-                    std::time::Duration::from_secs(u64::from(seconds)),
-                    Instant::now(),
-                );
+            Message::CountdownStarted { seconds, started } => {
+                self.countdown
+                    .trigger(Duration::from_secs(u64::from(seconds)), started);
                 self.sync_countdown_surface()
+            }
+            Message::ClearScreen(cleared) => self.clear_screen(cleared),
+            Message::ScreenReleased => {
+                self.captures = self.captures.saturating_sub(1);
+                Task::batch([self.sync_toast_surface(), self.sync_countdown_surface()])
+            }
+            Message::SurfaceClosed(id) => {
+                self.closing.remove(&id);
+                self.answer_cleared();
+                Task::none()
             }
             // A tick changes nothing in `self.countdown` (the countdown's
             // own `Instant` is fixed at trigger time — see
@@ -1002,6 +1021,7 @@ impl Daemon {
                 .map(Message::Flash),
             self.toasts.subscription().map(Message::Toast),
             self.countdown.subscription(now).map(Message::Countdown),
+            window::close_events().map(Message::SurfaceClosed),
             // Raw input, **only while a selection is in progress**. Gated
             // for the same reason the flash/toast ticks are: this is the
             // one subscription in the daemon that would otherwise deliver a
@@ -1071,6 +1091,7 @@ impl Daemon {
     /// remove_surface`.
     fn remove_surface(&mut self, id: window::Id) -> Task<Message> {
         self.windows.remove(&id);
+        self.closing.insert(id, Instant::now());
         Task::done(Message::RemoveWindow(id))
     }
 
@@ -1094,7 +1115,12 @@ impl Daemon {
     /// lose (its `Instant`s live on `Daemon`, not the surface), so the
     /// respawn is invisible to the user.
     fn sync_toast_surface(&mut self) -> Task<Message> {
-        let needed = self.toasts.len();
+        // Off the screen while a picture is taken; see `clear_screen`.
+        let needed = if self.captures > 0 {
+            0
+        } else {
+            self.toasts.len()
+        };
         match (self.toast_surface, needed) {
             (None, 0) => Task::none(),
             (None, _) => {
@@ -1148,7 +1174,9 @@ impl Daemon {
     /// back down, since nothing else in this daemon watches the countdown's
     /// own clock.
     fn sync_countdown_surface(&mut self) -> Task<Message> {
-        let active = self.countdown.is_active(Instant::now());
+        // Off the screen while a picture is taken, even if it still counts
+        // for another shot; see `clear_screen`.
+        let active = self.captures == 0 && self.countdown.is_active(Instant::now());
         match (self.countdown_surface, active) {
             (None, true) => {
                 let (id, task) =
@@ -1162,6 +1190,43 @@ impl Daemon {
             }
             // Already mapped-and-counting, or already unmapped-and-idle.
             _ => Task::none(),
+        }
+    }
+
+    /// Take the countdown and the toasts off the screen for one shot, and
+    /// tell it when they are gone.
+    ///
+    /// **"Gone" is an event, not a guess.** A removal takes a few turns of
+    /// the event loop, and a surface that was only just asked for is created
+    /// first and removed after that. iced reports a window as closed at the
+    /// moment its Wayland surface is destroyed, so the answer waits for that
+    /// report ([`Self::answer_cleared`]) for every surface still going away.
+    fn clear_screen(&mut self, cleared: mpsc::Sender<usize>) -> Task<Message> {
+        let now = Instant::now();
+        // `iced_layershell` reports nothing for a surface whose output was
+        // unplugged. The shot that met it has given up by now, and later ones
+        // must not wait for it again.
+        self.closing
+            .retain(|_, asked| now.saturating_duration_since(*asked) < shutter::CLEAR_LIMIT);
+
+        self.captures += 1;
+        // A card that goes away under the pointer never hears that the
+        // pointer left, and would stay paused forever.
+        self.toasts.resume_all(now);
+        let task = Task::batch([self.sync_toast_surface(), self.sync_countdown_surface()]);
+        self.awaiting_clear.push(cleared);
+        self.answer_cleared();
+        task
+    }
+
+    /// Answer every waiting shot, once no surface is still going away.
+    fn answer_cleared(&mut self) {
+        if !self.closing.is_empty() {
+            return;
+        }
+        for mut cleared in self.awaiting_clear.drain(..) {
+            // Fails when the shot stopped waiting; it needs no answer then.
+            let _ = cleared.try_send(self.windows.len());
         }
     }
 
@@ -1558,7 +1623,14 @@ enum Message {
     /// `dbus.rs`'s [`dbus::DaemonEvent::CountdownStarted`], forwarded
     /// through `dbus_worker_stream`. Maps the countdown pill
     /// (`Daemon::sync_countdown_surface`, via this variant's `update` arm).
-    CountdownStarted(u32),
+    CountdownStarted { seconds: u32, started: Instant },
+    /// A shot is about to take its picture — [`dbus::DaemonEvent::ClearScreen`].
+    /// See [`Daemon::clear_screen`].
+    ClearScreen(mpsc::Sender<usize>),
+    /// That shot has its picture — [`dbus::DaemonEvent::ScreenReleased`].
+    ScreenReleased,
+    /// A surface of this daemon was destroyed.
+    SurfaceClosed(window::Id),
     /// Wraps [`modules::countdown::Message`] (just `Tick`) — the pill's own
     /// gated redraw-and-recheck timer, the same shape [`Message::Flash`]
     /// uses for the flash's fade.
@@ -1725,9 +1797,11 @@ fn dbus_worker_stream(theme: &modules::SharedTheme) -> impl Stream<Item = Messag
                             focused_window,
                             reply,
                         }),
-                        dbus::DaemonEvent::CountdownStarted { seconds } => {
-                            Message::CountdownStarted(seconds)
+                        dbus::DaemonEvent::CountdownStarted { seconds, started } => {
+                            Message::CountdownStarted { seconds, started }
                         }
+                        dbus::DaemonEvent::ClearScreen { cleared } => Message::ClearScreen(cleared),
+                        dbus::DaemonEvent::ScreenReleased => Message::ScreenReleased,
                         dbus::DaemonEvent::RecordingFailed { message } => {
                             Message::RecordingFailed(message)
                         }
@@ -1869,6 +1943,77 @@ mod tests {
             assert_eq!(now, selection, "{name}");
             assert!(daemon.overlay_reply.is_some(), "{name}");
         }
+    }
+
+    fn warn(daemon: &mut Daemon) {
+        let _ = daemon.update(Message::Warning {
+            title: "title".to_string(),
+            body: "body".to_string(),
+        });
+    }
+
+    fn count_down(daemon: &mut Daemon, seconds: u32) {
+        let _ = daemon.update(Message::CountdownStarted {
+            seconds,
+            started: Instant::now(),
+        });
+    }
+
+    fn clear(daemon: &mut Daemon) -> mpsc::Receiver<usize> {
+        let (cleared, answer) = mpsc::channel(1);
+        let _ = daemon.update(Message::ClearScreen(cleared));
+        answer
+    }
+
+    #[test]
+    fn a_shot_is_answered_only_when_countdown_and_toast_are_destroyed() {
+        let mut daemon = boot(modules::classic_theme());
+        warn(&mut daemon);
+        count_down(&mut daemon, 60);
+        let toast = daemon.toast_surface.expect("a toast is up");
+        let countdown = daemon.countdown_surface.expect("a countdown is up");
+
+        let mut answer = clear(&mut daemon);
+        assert_eq!(daemon.toast_surface, None);
+        assert_eq!(daemon.countdown_surface, None);
+        assert!(answer.try_recv().is_err(), "nothing is destroyed yet");
+        let _ = daemon.update(Message::SurfaceClosed(toast));
+        assert!(answer.try_recv().is_err(), "the countdown is still there");
+        let _ = daemon.update(Message::SurfaceClosed(countdown));
+        assert_eq!(answer.try_recv().ok(), Some(1), "only the flash is left");
+    }
+
+    #[test]
+    fn a_shot_with_nothing_on_the_screen_is_answered_at_once() {
+        let mut daemon = boot(modules::classic_theme());
+        assert_eq!(clear(&mut daemon).try_recv().ok(), Some(1));
+    }
+
+    #[test]
+    fn a_toast_stays_off_the_screen_until_the_last_picture_is_taken() {
+        let mut daemon = boot(modules::classic_theme());
+        let _first = clear(&mut daemon);
+        let _second = clear(&mut daemon);
+        warn(&mut daemon);
+        count_down(&mut daemon, 60);
+        assert_eq!(daemon.toast_surface, None);
+        assert_eq!(daemon.countdown_surface, None);
+
+        let _ = daemon.update(Message::ScreenReleased);
+        assert_eq!(daemon.toast_surface, None, "the second shot is not done");
+        let _ = daemon.update(Message::ScreenReleased);
+        assert!(daemon.toast_surface.is_some());
+        assert!(daemon.countdown_surface.is_some());
+    }
+
+    #[test]
+    fn a_surface_that_never_reports_back_holds_up_one_shot_only() {
+        let mut daemon = boot(modules::classic_theme());
+        let Some(long_ago) = Instant::now().checked_sub(shutter::CLEAR_LIMIT) else {
+            return;
+        };
+        daemon.closing.insert(window::Id::unique(), long_ago);
+        assert_eq!(clear(&mut daemon).try_recv().ok(), Some(1));
     }
 
     #[test]

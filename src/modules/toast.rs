@@ -343,6 +343,14 @@ impl ToastStack {
         }
     }
 
+    /// Let every card's clock run again, hovered or not. For when the surface
+    /// is removed: no "the pointer left" will arrive from it.
+    pub fn resume_all(&mut self, now: Instant) {
+        for toast in &mut self.toasts {
+            toast.resume(now);
+        }
+    }
+
     /// Ticks only while at least one toast is up — the same gated shape
     /// [`crate::modules::flash::Flash::subscription`] uses.
     pub fn subscription(&self) -> Subscription<Message> {
@@ -683,6 +691,22 @@ mod tests {
             unreachable!("Handle::Rgba");
         };
         assert_eq!(pixels.len(), (width * height * 4) as usize);
+    }
+
+    #[test]
+    fn resuming_all_lets_a_hovered_card_expire() {
+        let theme = theme();
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        stack.push_notice("title", "body", now);
+        stack.update(Message::Hovered(0), now, &theme);
+        let later = now + Duration::from_secs(60);
+        stack.update(Message::Tick, later, &theme);
+        assert_eq!(stack.len(), 1, "a hovered card waits");
+
+        stack.resume_all(later);
+        stack.update(Message::Tick, later + Duration::from_secs(60), &theme);
+        assert!(stack.is_empty());
     }
 
     // -- Toast's pausable stopwatch -----------------------------------------
