@@ -60,6 +60,7 @@ mod config;
 mod dbus;
 mod encode;
 mod modules;
+mod shutdown;
 mod shutter;
 mod storage;
 
@@ -755,6 +756,10 @@ struct Daemon {
     awaiting_clear: Vec<mpsc::Sender<usize>>,
     /// The line of shots, shared with the D-Bus service.
     line: shutter::Line,
+    /// The one recorder, shared with the D-Bus service and the tray.
+    recorder: dbus::SharedRecorder,
+    /// The daemon is on its way out: no new selection opens.
+    quitting: bool,
 }
 
 impl Daemon {
@@ -811,8 +816,20 @@ impl Daemon {
         match message {
             Message::Shutdown(reason) => {
                 reason.log();
+                if self.quitting {
+                    return Task::none();
+                }
+                self.quitting = true;
                 // The shots still in the line fail now, with a reason.
                 self.line.close();
+                // The selection holds the keyboard, so it goes first, and
+                // with it everything else that is on the screen. What records
+                // was told to stop before this message was sent
+                // (`ask_to_quit`), and only the last task waits for it.
+                let selection = self.cancel_selection();
+                let (cleared, gone) = mpsc::channel(1);
+                let surfaces = self.clear_screen(cleared);
+                let saved = Task::future(shutdown::finished(self.recorder.clone(), gone));
                 // `iced::exit()` is `iced_runtime::exit()` re-exported —
                 // it produces `Action::Exit`, which `iced_layershell`'s
                 // event loop turns into `ReturnData::RequestExit` and
@@ -820,7 +837,7 @@ impl Daemon {
                 // returns `Ok(())`, so the process exits 0 — the "exits
                 // cleanly" CLAUDE.md's single-instance rule asks for,
                 // reused here for the signal-shutdown case too.
-                iced::exit()
+                Task::batch([selection, surfaces, saved.then(|()| iced::exit())])
             }
             // The PrintScr flow's tail (PLAN.md Stage 6, task 3): a
             // screenshot was just saved (`dbus.rs`'s `CaptureService::
@@ -1046,11 +1063,12 @@ impl Daemon {
         let shared = SharedState {
             theme: self.tray_theme.clone(),
             line: self.line.clone(),
+            recorder: self.recorder.clone(),
         };
         Subscription::batch([
-            Subscription::run_with(shared, dbus_worker_stream),
+            Subscription::run_with(shared.clone(), dbus_worker_stream),
             midgard::live::subscription_with(self.watch.clone()).map(Message::Appearance),
-            Subscription::run(shutdown_signal_stream),
+            Subscription::run_with(shared, shutdown_signal_stream),
             self.flash
                 .subscription(now, modules::flash::fade(&self.theme))
                 .map(Message::Flash),
@@ -1327,16 +1345,21 @@ impl Daemon {
     /// if a region shot feels sluggish — see the Stage 7 handoff for how it
     /// was measured live.
     fn begin_region(&mut self, request: RegionRequest) -> Task<Message> {
-        if self.overlay.is_some() {
+        let refusal = if self.quitting {
+            Some("the daemon is shutting down")
+        } else if self.overlay.is_some() {
+            Some("a region selection is already in progress")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
             let mut reply = request.reply;
             if reply
-                .try_send(dbus::RegionOutcome::Unavailable(
-                    "a region selection is already in progress",
-                ))
+                .try_send(dbus::RegionOutcome::Unavailable(why))
                 .is_err()
             {
                 eprintln!(
-                    "skuggsja: daemon: could not refuse a second region selection — the \
+                    "skuggsja: daemon: could not refuse a region selection — the \
                      caller is gone"
                 );
             }
@@ -1373,6 +1396,17 @@ impl Daemon {
                 self.finish_overlay(dbus::RegionOutcome::SelectedWindow(window))
             }
         }
+    }
+
+    /// Cancel an open selection from inside the daemon: the caller hears what
+    /// it hears after Escape, and the overlay and its keyboard grab go. Does
+    /// nothing when no selection is open. Run the returned task, which is what
+    /// removes the surface.
+    fn cancel_selection(&mut self) -> Task<Message> {
+        if self.overlay.is_none() {
+            return Task::none();
+        }
+        self.finish_overlay(dbus::RegionOutcome::Cancelled)
     }
 
     /// Answer the waiting D-Bus call and tear the overlay down.
@@ -1820,14 +1854,27 @@ impl ShutdownReason {
 struct SharedState {
     theme: modules::SharedTheme,
     line: shutter::Line,
+    recorder: dbus::SharedRecorder,
 }
 
-/// iced keys a subscription on a hash of its data. Both fields are made once
-/// and live as long as the daemon, so one of them is enough.
+/// iced keys a subscription on a hash of its data. Every field is made once
+/// and lives as long as the daemon, so one of them is enough.
 impl std::hash::Hash for SharedState {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.theme.hash(state);
     }
+}
+
+/// The only way to quit the daemon: stop a recording, start the time limit,
+/// then tell the event loop. In this order, so that a stuck event loop does
+/// not keep the process alive.
+async fn ask_to_quit(
+    sender: &mut mpsc::Sender<Message>,
+    recorder: &dbus::SharedRecorder,
+    reason: ShutdownReason,
+) {
+    shutdown::enforce_limit(recorder);
+    let _ = sender.send(Message::Shutdown(reason)).await;
 }
 
 /// The D-Bus worker: connect to the session bus, claim `io.nodetwo.Midgard.Capture1`
@@ -1850,16 +1897,17 @@ impl std::hash::Hash for SharedState {
 /// If `sender.send(..)` ever fails (the iced runtime shut down), the loop
 /// simply stops — there's nothing further to forward to.
 fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
-    let SharedState { theme, line } = shared.clone();
+    let SharedState {
+        theme,
+        line,
+        recorder,
+    } = shared.clone();
     iced::stream::channel(8, async move |mut sender: mpsc::Sender<Message>| {
         let connection = match zbus::Connection::session().await {
             Ok(connection) => connection,
             Err(err) => {
-                let _ = sender
-                    .send(Message::Shutdown(ShutdownReason::DBusUnavailable(
-                        err.to_string(),
-                    )))
-                    .await;
+                let reason = ShutdownReason::DBusUnavailable(err.to_string());
+                ask_to_quit(&mut sender, &recorder, reason).await;
                 return;
             }
         };
@@ -1871,7 +1919,7 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
         // up method calls.
         let (events_tx, mut events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
 
-        match dbus::serve(&connection, events_tx, theme, line).await {
+        match dbus::serve(&connection, events_tx, theme, line, recorder.clone()).await {
             Ok(dbus::ServeOutcome::Serving) => {
                 while let Some(event) = events_rx.next().await {
                     let message = match event {
@@ -1914,7 +1962,8 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
                         // — reuses the existing shutdown path exactly like a
                         // SIGTERM would.
                         dbus::DaemonEvent::QuitRequested => {
-                            Message::Shutdown(ShutdownReason::TrayQuit)
+                            ask_to_quit(&mut sender, &recorder, ShutdownReason::TrayQuit).await;
+                            continue;
                         }
                         // **Stage 16.** A `PickColor` call resolved — the
                         // clipboard copy already happened in `dbus.rs`; this
@@ -1929,16 +1978,11 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
                 }
             }
             Ok(dbus::ServeOutcome::AlreadyRunning) => {
-                let _ = sender
-                    .send(Message::Shutdown(ShutdownReason::AlreadyRunning))
-                    .await;
+                ask_to_quit(&mut sender, &recorder, ShutdownReason::AlreadyRunning).await;
             }
             Err(err) => {
-                let _ = sender
-                    .send(Message::Shutdown(ShutdownReason::DBusUnavailable(
-                        err.to_string(),
-                    )))
-                    .await;
+                let reason = ShutdownReason::DBusUnavailable(err.to_string());
+                ask_to_quit(&mut sender, &recorder, reason).await;
             }
         }
     })
@@ -1953,8 +1997,9 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
 /// sanctioned place to run async code outside iced's own event loop is
 /// exactly this kind of stream (see this module's doc comment on "one
 /// runtime").
-fn shutdown_signal_stream() -> impl Stream<Item = Message> {
-    iced::stream::channel(1, async |mut sender: mpsc::Sender<Message>| {
+fn shutdown_signal_stream(shared: &SharedState) -> impl Stream<Item = Message> {
+    let recorder = shared.recorder.clone();
+    iced::stream::channel(1, async move |mut sender: mpsc::Sender<Message>| {
         use tokio::signal::unix::{signal, SignalKind};
 
         let mut sigterm = match signal(SignalKind::terminate()) {
@@ -1977,7 +2022,7 @@ fn shutdown_signal_stream() -> impl Stream<Item = Message> {
             _ = sigint.recv() => {}
         }
 
-        let _ = sender.send(Message::Shutdown(ShutdownReason::Signal)).await;
+        ask_to_quit(&mut sender, &recorder, ShutdownReason::Signal).await;
     })
 }
 
@@ -2038,6 +2083,60 @@ mod tests {
             assert_eq!(now, selection, "{name}");
             assert!(daemon.overlay_reply.is_some(), "{name}");
         }
+    }
+
+    /// A daemon with an open selection, its surface, and the caller's end.
+    fn selecting() -> (Daemon, window::Id, mpsc::Receiver<dbus::RegionOutcome>) {
+        let mut daemon = boot(modules::classic_theme());
+        let (reply, answer) = mpsc::channel(1);
+        let _ = daemon.update(selection_request(reply));
+        let id = daemon.overlay_surface.expect("the overlay is up");
+        (daemon, id, answer)
+    }
+
+    fn selection_request(reply: mpsc::Sender<dbus::RegionOutcome>) -> Message {
+        Message::BeginRegion(RegionRequest {
+            frame: modules::overlay::FrozenFrame::new(image::Handle::from_rgba(1, 1, vec![0; 4])),
+            output: modules::overlay::tests::output_at(0, 0),
+            focused_window: None,
+            reply,
+        })
+    }
+
+    #[test]
+    fn a_quit_cancels_the_selection_and_clears_the_screen_while_a_recording_ends() {
+        let (mut daemon, overlay, mut answer) = selecting();
+        warn(&mut daemon);
+        let toast = daemon.toast_surface.expect("a toast is up");
+        dbus::lock_recorder(&daemon.recorder)
+            .begin_start(Instant::now())
+            .expect("nothing records yet");
+
+        let _ = daemon.update(Message::Shutdown(ShutdownReason::Signal));
+
+        assert_eq!(answer.try_recv().ok(), Some(dbus::RegionOutcome::Cancelled));
+        assert!(daemon.overlay.is_none() && daemon.overlay_surface.is_none());
+        assert!(daemon.closing.contains_key(&overlay));
+        assert!(daemon.closing.contains_key(&toast));
+        assert_eq!(daemon.awaiting_clear.len(), 1, "the exit waits for both");
+        let _ = daemon.update(Message::SurfaceClosed(toast));
+        let _ = daemon.update(Message::SurfaceClosed(overlay));
+        assert!(daemon.awaiting_clear.is_empty());
+    }
+
+    #[test]
+    fn no_selection_opens_while_the_daemon_quits() {
+        let mut daemon = boot(modules::classic_theme());
+        let _ = daemon.update(Message::Shutdown(ShutdownReason::TrayQuit));
+
+        let (reply, mut answer) = mpsc::channel(1);
+        let _ = daemon.update(selection_request(reply));
+
+        assert!(matches!(
+            answer.try_recv(),
+            Ok(dbus::RegionOutcome::Unavailable(_))
+        ));
+        assert!(daemon.overlay_surface.is_none());
     }
 
     fn warn(daemon: &mut Daemon) {

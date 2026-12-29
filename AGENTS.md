@@ -818,6 +818,27 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     screen (seen live in nested niri).
   - Any namespace a new layer-shell surface gets must start with
     `saola-capture`, or `wait_for_layers` does not count it.
+- **Quitting has one path and one limit** (`src/shutdown.rs`, issue #40). The
+  tray's Quit, SIGTERM and SIGINT all go through `main.rs::ask_to_quit`: tell
+  the recorder to stop and to refuse new recordings (`dbus::stop_for_quit`) →
+  start the clock → `Message::Shutdown`, which cancels an open selection and
+  clears the screen → wait for the surfaces, then for the recording →
+  `iced::exit()`. Three rules:
+  - **Never send `Message::Shutdown` or call `iced::exit()` directly.** Dropping
+    iced's runtime waits without a limit for running `spawn_blocking` work, and
+    a surface that is still mapped then keeps the keyboard.
+  - **The clock is a thread, and it ends the process with `_exit`.** It allows
+    5 s, or, while a recording is being saved, `ffmpeg_cli::STUCK_LIMIT` + 5 s
+    (24 s) without a sign of life from the encoder. Only
+    `FfmpegSink::wait_for_finish` decides what a sign of life is; it reports
+    each one through `encode::Heartbeat`, and the clock only counts them. So a
+    quit never gives up on a file before the encoder does, including after the
+    encoder's own 5 min limit on a file that does not change. The clock kills
+    what is left of ffmpeg first, and no other child: app windows outlive the
+    daemon.
+  - **A recording is over when it is announced, not when the phase is `Idle`**:
+    `RecorderState::is_settled` also covers the D-Bus signal and the reply to a
+    waiting stop.
 - **Four surface lifecycles now exist, and a new surface picks one
   deliberately** (`main.rs`'s `SurfaceRole`): *permanent* (the flash —
   spawned at boot, toggles opacity, replaced only for a picture taken right
@@ -1370,8 +1391,12 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 - **Saved captures and the history index** (`src/storage.rs`, Stage 5).
   Files go to `--output` > `save-dir` > `~/Pictures/Captures` (created on
   demand), named `Screenshot_YYYY-MM-DD_HH-MM-SS.<ext>` in **local** time,
-  with a `-1`, `-2`, … suffix on collision; every write is `.name.part` +
-  `rename`, so a failed write never leaves a truncated image. The clipboard
+  with a `-1`, `-2`, … suffix on collision. A new capture never replaces a
+  file: the stem is claimed by creating `.webp` (every save, whatever its
+  format) and, when a PNG is written, `.png` with `create_new` (which also
+  holds between processes), and an unused claim is removed. Every write goes
+  to its own `.skuggsja-<pid>-<n>.part` and is then
+  `rename`d, so a failed write never leaves a truncated image. The clipboard
   always gets **PNG** (`image/png` is what every paste target understands),
   regardless of the saved format. The index is append-only **JSON Lines** at
   `$XDG_DATA_HOME/saola/capture/history.jsonl` (default

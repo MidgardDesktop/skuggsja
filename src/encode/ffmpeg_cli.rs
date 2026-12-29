@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    ffmpeg_args, select_encoder, EncodeError, EncodePreset, EncoderChoice, EncoderSink, RecordSpec,
-    VideoEncoder,
+    ffmpeg_args, select_encoder, EncodeError, EncodePreset, EncoderChoice, EncoderSink, Heartbeat,
+    RecordSpec, VideoEncoder,
 };
 
 /// How many stderr lines are kept for the error message. Enough to include
@@ -130,6 +130,16 @@ const WRITE_POLL: Duration = Duration::from_millis(50);
 /// does not end a process stuck in the kernel (a hung GPU, a dead network
 /// share) until the kernel lets go of it.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest an ffmpeg that does nothing at all can hold up the end of a
+/// recording: the frame in flight, then the wait for a sign of life, SIGINT,
+/// SIGKILL, and the last of its stderr.
+pub(crate) const STUCK_LIMIT: Duration = WRITE_LIMITS
+    .stop_grace
+    .saturating_add(FINISH_LIMITS.stall)
+    .saturating_add(FINISH_LIMITS.sigint_grace)
+    .saturating_add(KILL_WAIT)
+    .saturating_add(KILL_WAIT);
 
 /// Poll granularity for every bounded wait in this file.
 const WAIT_POLL: Duration = Duration::from_millis(25);
@@ -395,6 +405,8 @@ pub struct FfmpegSink {
     /// Whether CPU time is a sign of progress: only when the CPU is what
     /// encodes. A hardware encoder's driver can spin while it is hung.
     cpu_counts: bool,
+    /// Told of each sign of progress while the file is finished.
+    finishing: Heartbeat,
     /// Why there is no more stdin, for every later call to repeat.
     stalled: bool,
     interrupted: bool,
@@ -421,14 +433,18 @@ impl FfmpegSink {
     /// pool (`dbus::run_blocking`), never on the executor.
     ///
     /// `stop` is the recording's own stop flag. The sink only reads it, to
-    /// notice a stop while a frame is being written.
+    /// notice a stop while a frame is being written. `finishing` hears of each
+    /// sign of progress while [`EncoderSink::finish`] runs.
     pub fn start(
         spec: &RecordSpec,
         choice: EncoderChoice,
         stop: Arc<AtomicBool>,
+        finishing: Heartbeat,
     ) -> Result<Self, EncodeError> {
         ensure_ffmpeg_available()?;
-        Self::spawn(Path::new("ffmpeg"), spec, choice, stop, WRITE_LIMITS)
+        let mut sink = Self::spawn(Path::new("ffmpeg"), spec, choice, stop, WRITE_LIMITS)?;
+        sink.finishing = finishing;
+        Ok(sink)
     }
 
     fn spawn(
@@ -491,6 +507,7 @@ impl FfmpegSink {
             finish_limits: FINISH_LIMITS,
             read_io: io_counters,
             cpu_counts: !choice.encoder.is_vaapi(),
+            finishing: Heartbeat::default(),
             stalled: false,
             interrupted: false,
         };
@@ -638,6 +655,7 @@ impl FfmpegSink {
                 io_seen = io;
                 cpu_seen = cpu_now;
                 progress = Instant::now();
+                self.finishing.beat();
             }
             let file = file_state(&self.path);
             if file != file_seen {
@@ -1417,6 +1435,80 @@ mod tests {
         let err = Box::new(sink).finish().unwrap_err();
 
         assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+
+    /// Finish `sink` while the clock of a quit runs, and insist that the
+    /// result is in before the clock runs out.
+    fn finish_during_a_quit(sink: FfmpegSink) -> Result<PathBuf, EncodeError> {
+        use crate::shutdown::{wait_while_moving, Activity, Limits};
+
+        let beats = sink.finishing.clone();
+        let finish = std::thread::spawn(move || Box::new(sink).finish());
+        let limits = Limits {
+            recording: TEST_FINISH.stall + TEST_FINISH.sigint_grace + Duration::from_millis(500),
+            other: Duration::ZERO,
+        };
+        wait_while_moving(limits, || Activity {
+            recording: !finish.is_finished(),
+            finishing: beats.count(),
+        });
+        assert!(finish.is_finished(), "the quit cut the recording off");
+        finish.join().unwrap()
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_file_whose_ffmpeg_hides_its_io() {
+        let dir = fakes::TempDir::new("quit-no-io");
+        let body = like_ffmpeg("cat >/dev/null; sleep 3\necho $s >\"$out\"");
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+        sink.read_io = |_| None;
+
+        let path = finish_during_a_quit(sink).unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "0\n");
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_software_encoder_busy_without_io() {
+        let dir = fakes::TempDir::new("quit-busy");
+        // Busy by the clock and not by a count, which takes a minute on a
+        // loaded machine.
+        let body = like_ffmpeg(
+            "cat >/dev/null; trap 'done=1' USR1; (sleep 3; kill -USR1 $$) &\n\
+             while [ -z \"$done\" ]; do :; done\necho $s >\"$out\"",
+        );
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+
+        let path = finish_during_a_quit(sink).unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "0\n");
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_file_still_being_written() {
+        let dir = fakes::TempDir::new("quit-writing");
+        let body = like_ffmpeg(
+            "cat >/dev/null\nfor i in $(seq 30); do echo x >>\"$out\"; sleep 0.1; done",
+        );
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+
+        let path = finish_during_a_quit(sink).unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "x\n".repeat(30));
+    }
+
+    #[test]
+    fn a_stuck_ffmpeg_is_reported_before_a_quit_gives_up() {
+        let dir = fakes::TempDir::new("quit-stuck");
+        let mut sink = fake_sink(&dir, "trap '' INT\nexec sleep 20", TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+
+        let err = finish_during_a_quit(sink).unwrap_err();
+
         assert!(err.to_string().contains("stopped responding"), "{err}");
     }
 

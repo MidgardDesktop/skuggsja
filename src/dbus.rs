@@ -155,6 +155,7 @@ enum Picture {
 /// outside this file ever constructs one or reads its fields (both of which
 /// stay private; only the *type name* needs to be nameable for the alias
 /// itself to type-check under `-D warnings`' `private_interfaces` lint).
+#[derive(Debug)]
 pub(crate) struct ActiveRecording {
     /// Set to `true` to ask the pump to finish. An `AtomicBool` rather than a
     /// channel because the pump reads it on every loop turn and nothing ever
@@ -1166,6 +1167,7 @@ impl CaptureService {
         let output_dir = options.output_dir.clone();
         let audio_spec = audio.spec.clone();
         let sink_stop = Arc::clone(stop);
+        let finishing = lock_recorder(&self.recorder).finishing();
         let sink = run_blocking(move || {
             let path =
                 crate::storage::allocate_recording_path(output_dir.as_deref(), preset.extension())
@@ -1179,7 +1181,7 @@ impl CaptureService {
             let choice = ffmpeg_cli::choose_encoder(preset, vaapi_device.as_deref())
                 .map_err(|err| err.to_string())?;
             let mut sink: Box<dyn EncoderSink> = Box::new(
-                ffmpeg_cli::FfmpegSink::start(&spec, choice, sink_stop)
+                ffmpeg_cli::FfmpegSink::start(&spec, choice, sink_stop, finishing)
                     .map_err(|err| err.to_string())?,
             );
             // The frame that was waited for in step 4 is the recording's
@@ -1355,6 +1357,9 @@ impl CaptureService {
                      {frames} frame(s) encoded, {dropped} dropped",
                     elapsed.as_secs_f64()
                 );
+                // Before the phase is `Idle`, so a quit waits for the rest of
+                // this task too.
+                state.announcing();
                 state
                     .finished(result.as_ref().map(|_| ()).map_err(|why| why.clone()))
                     .and_then(|active| active.waiter)
@@ -1416,6 +1421,7 @@ impl CaptureService {
                 // process exited); the file is saved either way.
                 let _ = waiter.send(result);
             }
+            lock_recorder(&recorder).announced();
         });
     }
 }
@@ -1851,6 +1857,30 @@ pub(crate) async fn stop_recording_now(recorder: &SharedRecorder) -> Result<Stri
     }
 }
 
+/// Stop whatever is recording and refuse every new recording, because the
+/// daemon is quitting. Does not wait: `RecorderState::is_settled` says when
+/// the recording is saved and announced.
+///
+/// Not [`stop_recording_now`], which can only wait for a recording that nobody
+/// else is stopping yet.
+pub(crate) fn stop_for_quit(recorder: &SharedRecorder) {
+    use crate::modules::recorder::StopOutcome;
+
+    let mut state = lock_recorder(recorder);
+    state.refuse_starts();
+    // An error means nothing records, or a stop is already on its way. A start
+    // that is still in flight sees the stop flag and unwinds by itself.
+    if state.request_stop() == Ok(StopOutcome::Stopping) {
+        match state.active_mut() {
+            Some(active) => active.stop.store(true, Ordering::Release),
+            // Not reachable; see `stop_recording_now`.
+            None => {
+                state.finished(Err("the recording had no live handle".to_string()));
+            }
+        }
+    }
+}
+
 /// What [`serve`] settled into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeOutcome {
@@ -1882,13 +1912,11 @@ pub async fn serve(
     events: iced::futures::channel::mpsc::Sender<DaemonEvent>,
     theme: crate::modules::SharedTheme,
     line: crate::shutter::Line,
+    // The daemon owns the one recorder, because quitting has to wait for it.
+    // `CaptureService` and `modules::tray` get clones (see
+    // [`SharedRecorder`]'s doc comment), so there is one source of truth.
+    recorder: SharedRecorder,
 ) -> zbus::Result<ServeOutcome> {
-    // **Stage 12**: built here, before `CaptureService` takes ownership of
-    // its own clone, so `modules::tray` can share the exact same recorder
-    // (see [`SharedRecorder`]'s doc comment) rather than the tray icon and
-    // the actual recording state ever being two sources of truth.
-    let recorder = SharedRecorder::default();
-
     connection
         .object_server()
         .at(
@@ -2463,5 +2491,75 @@ mod tests {
             stopping.await.unwrap(),
             Ok("/tmp/Recording.mkv".to_string())
         );
+    }
+
+    /// A quit stops the recording, lets the encoder close the file, and is not
+    /// done before the usual finish notice is out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quit_saves_the_running_recording_first() {
+        let Some(mut recording) = FakeRecording::start().await else {
+            return;
+        };
+        let (mut gone, surfaces) = iced::futures::channel::mpsc::channel(1);
+        gone.try_send(1).unwrap();
+        stop_for_quit(&recording.recorder);
+        let quit = tokio::spawn(crate::shutdown::finished(
+            recording.recorder.clone(),
+            surfaces,
+        ));
+        recording.wait_for_stop_flag().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!quit.is_finished(), "the closing frame is still written");
+
+        drop(recording.gate);
+        tokio::time::timeout(fakes::PATIENCE, quit)
+            .await
+            .expect("the quit never ended")
+            .unwrap();
+        assert!(recording.finished.load(Ordering::SeqCst));
+        assert!(matches!(
+            recording.events.try_recv(),
+            Ok(DaemonEvent::RecordingFinished { .. })
+        ));
+        assert!(lock_recorder(&recording.recorder)
+            .begin_start(Instant::now())
+            .is_err());
+    }
+
+    /// The person who stopped the recording is still waiting for its path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quit_during_a_stop_still_answers_that_stop() {
+        let Some(recording) = FakeRecording::start().await else {
+            return;
+        };
+        let stopping = tokio::spawn({
+            let recorder = recording.recorder.clone();
+            async move { stop_recording_now(&recorder).await }
+        });
+        recording.wait_for_stop_flag().await;
+        stop_for_quit(&recording.recorder);
+        assert!(!lock_recorder(&recording.recorder).is_settled());
+        drop(recording.gate);
+
+        assert_eq!(
+            stopping.await.unwrap(),
+            Ok("/tmp/Recording.mkv".to_string())
+        );
+        wait_until("the recording being settled", || {
+            lock_recorder(&recording.recorder).is_settled()
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_quit_during_a_start_cancels_the_start() {
+        let recorder = SharedRecorder::default();
+        lock_recorder(&recorder)
+            .begin_start(Instant::now())
+            .unwrap();
+        stop_for_quit(&recorder);
+        let state = lock_recorder(&recorder);
+        assert!(state.stop_flag().load(Ordering::Acquire));
+        assert!(!state.is_settled(), "the start has to unwind first");
     }
 }

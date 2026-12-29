@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn output_at(x: i32, y: i32) -> OutputInfo {
+    pub(crate) fn output_at(x: i32, y: i32) -> OutputInfo {
         OutputInfo {
             name: "DP-2".to_string(),
             logical: LogicalRect {
