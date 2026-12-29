@@ -1359,8 +1359,12 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 - **Saved captures and the history index** (`src/storage.rs`, Stage 5).
   Files go to `--output` > `save-dir` > `~/Pictures/Captures` (created on
   demand), named `Screenshot_YYYY-MM-DD_HH-MM-SS.<ext>` in **local** time,
-  with a `-1`, `-2`, … suffix on collision; every write is `.name.part` +
-  `rename`, so a failed write never leaves a truncated image. The clipboard
+  with a `-1`, `-2`, … suffix on collision. A new capture never replaces a
+  file: the stem is claimed by creating `.webp` (every save, whatever its
+  format) and, when a PNG is written, `.png` with `create_new` (which also
+  holds between processes), and an unused claim is removed. Every write goes
+  to its own `.skuggsja-<pid>-<n>.part` and is then
+  `rename`d, so a failed write never leaves a truncated image. The clipboard
   always gets **PNG** (`image/png` is what every paste target understands),
   regardless of the saved format. The index is append-only **JSON Lines** at
   `$XDG_DATA_HOME/saola/capture/history.jsonl` (default
