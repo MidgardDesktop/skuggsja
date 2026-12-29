@@ -103,10 +103,9 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > instead of a dragged rectangle, without needing its own picker UI. **Stage
 > 8 also adds a visible countdown**: `src/modules/countdown.rs` maps a small
 > ink pill (tabular-numeral whole seconds, self-expiring) for the duration of
-> any `--delay N` on any of the three shot kinds — the sleep itself is
-> unchanged (still `capture::sleep_for_delay`, run inside the blocking
-> capture task), this is purely the visible half of a wait that used to be
-> silent. **A Stage 5–7 bug fixed in Stage 8**: a delayed `--fullscreen` used
+> any `--delay N` on any of the three shot kinds. The wait itself lives in
+> `src/shutter.rs` (see Architecture, "A shot clears the screen first");
+> the pill is its visible half. **A Stage 5–7 bug fixed in Stage 8**: a delayed `--fullscreen` used
 > to sleep for `2 × --delay` (once in `take_screenshot`'s old top-level
 > sleep, again inside `freeze_focused_output`); delay now has exactly one
 > owner per shot kind.
@@ -765,6 +764,28 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   **original `Frame`**, which never left the D-Bus task. There is no second
   screencopy anywhere in that chain, and there must never be: the overlay is
   mapped by then, and screencopy composites layer-shell surfaces.
+- **A shot clears the screen first** (`src/shutter.rs`). Screencopy includes
+  the daemon's own layer-shell surfaces, so every daemon screenshot goes
+  through `shutter::take`: show the countdown → `tokio::time::sleep` for the
+  delay → `DaemonEvent::ClearScreen` → capture on the blocking pool →
+  `DaemonEvent::ScreenReleased`. Four rules:
+  - **Never wait for a delay inside `spawn_blocking`.** The pool has 512
+    threads, and as many waiting shots stop every other capture. The one
+    `thread::sleep` for a delay is in `capture::take_screenshot`, which only
+    `--no-daemon` uses. `capture::resolve_target` runs before the wait and
+    `capture::capture_target` after it; neither waits.
+  - **Two signals say the surfaces are gone, no fixed sleep.**
+    `Daemon::clear_screen` answers when iced has reported every removed
+    surface as closed (that also covers a surface that was still being
+    created), then `screencopy::wait_for_layers` asks niri until its own list
+    agrees. Both have a limit (1 s and 250 ms); past it the picture is taken
+    anyway.
+  - **While `Daemon::captures` is not zero no toast or countdown maps**,
+    whatever else happens. A new surface that must stay out of pictures checks
+    it in its `sync_*` method. The flash is not covered: it stays mapped, so a
+    shot within ~150 ms of the one before can still catch its fade.
+  - Any namespace a new layer-shell surface gets must start with
+    `saola-capture`, or `wait_for_layers` does not count it.
 - **Four surface lifecycles now exist, and a new surface picks one
   deliberately** (`main.rs`'s `SurfaceRole`): *permanent* (the flash —
   spawned at boot, never unmapped, toggles opacity; the only shape that

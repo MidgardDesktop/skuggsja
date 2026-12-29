@@ -277,10 +277,27 @@ pub enum DaemonEvent {
     /// about to start counting down — maps `modules::countdown`'s pill so
     /// the countdown is visible before the shutter, not just felt as a
     /// pause. Fire-and-forget, like [`Self::CaptureTaken`]: nothing waits on
-    /// an answer, so this is offered with `try_send` from
-    /// [`CaptureService::screenshot`], never `.send().await`, for the same
-    /// reason every other daemon-side bridge in this file is.
-    CountdownStarted { seconds: u32 },
+    /// an answer, so this is offered with `try_send` from `shutter::take`,
+    /// never `.send().await`, for the same reason every other daemon-side
+    /// bridge in this file is.
+    ///
+    /// `started` is when the wait began. The pill counts from it, not from
+    /// when the event arrives, so the pill and the wait end together.
+    CountdownStarted { seconds: u32, started: Instant },
+    /// A picture is about to be taken: remove the countdown and the toasts,
+    /// and keep them off until the matching [`Self::ScreenReleased`].
+    /// Screencopy includes layer-shell surfaces, so anything left mapped is
+    /// in the picture. Sent only by `shutter::take`.
+    ///
+    /// The answer on `cleared` comes once the surfaces are destroyed, and is
+    /// the number of surfaces the daemon still has. It is an
+    /// `mpsc::Sender` for the reason [`Self::BeginRegion`]'s `reply` is.
+    ClearScreen {
+        cleared: iced::futures::channel::mpsc::Sender<usize>,
+    },
+    /// The picture is taken (or will not be): the toasts may come back.
+    /// Exactly one follows every [`Self::ClearScreen`].
+    ScreenReleased,
     /// **Stage 11.** A recording ended badly — the encoder died (a full disk
     /// is the realistic case), the cast collapsed, or ffmpeg refused the
     /// stream. PLAN.md Stage 11 task 2: "disk-full and mid-stream-death
@@ -360,9 +377,10 @@ pub enum RegionOutcome {
 // a stub again, recreating a one-line version of this is cheap; keeping an
 // unused one around is not.
 
-/// The daemon's half of the `shot` pipeline — the exact two library calls
-/// `main.rs`'s `--no-daemon` branch makes, in the same order, differing only
-/// in who ends up owning the clipboard selection.
+/// The daemon's half of the `shot` pipeline for every shot that needs no
+/// overlay — the same library calls `main.rs`'s `--no-daemon` branch makes,
+/// in the same order, differing in how the delay is waited out
+/// (`shutter::take`) and in who ends up owning the clipboard selection.
 ///
 /// Returns the [`Frame`](crate::capture::Frame) alongside the
 /// [`SavedCapture`](crate::storage::SavedCapture) as of Stage 6 (Stage 5
@@ -370,24 +388,49 @@ pub enum RegionOutcome {
 /// needs it, still in memory, to build the toast's thumbnail without a
 /// second file read + decode.
 ///
-/// Blocking; always called from [`run_blocking`].
-fn capture_and_save(
-    options: &crate::cli::CaptureOptions,
+/// Three separate trips to the blocking pool, so that the wait between the
+/// first two holds no thread, and so that the toasts are back on the screen
+/// as soon as the picture is taken instead of after it is encoded.
+async fn capture_and_save(
+    events: &iced::futures::channel::mpsc::Sender<DaemonEvent>,
+    options: crate::cli::CaptureOptions,
 ) -> Result<(crate::storage::SavedCapture, crate::capture::Frame), String> {
-    let backend = crate::capture::screencopy::ScreencopyBackend::new();
-    let frame =
-        crate::capture::take_screenshot(&backend, options).map_err(|err| err.to_string())?;
-    let saved = crate::storage::save_capture(
-        &frame,
-        options,
-        options.kind,
-        // The daemon outlives the copy, so it can serve the selection
-        // itself rather than spawning a helper — see `storage`'s module
-        // doc comment on why a Wayland "copy" needs somebody to stay alive.
-        crate::storage::ClipboardOwner::ThisProcess,
+    let options = Arc::new(options);
+
+    let asked = Arc::clone(&options);
+    let target = run_blocking(move || {
+        let backend = crate::capture::screencopy::ScreencopyBackend::new();
+        crate::capture::resolve_target(&backend, &asked).map_err(|err| err.to_string())
+    })
+    .await?;
+
+    let asked = Arc::clone(&options);
+    let frame = crate::shutter::take(
+        events,
+        options.delay,
+        crate::capture::screencopy::wait_for_layers,
+        move || {
+            let backend = crate::capture::screencopy::ScreencopyBackend::new();
+            crate::capture::capture_target(&backend, target, &asked).map_err(|err| err.to_string())
+        },
     )
-    .map_err(|err| err.to_string())?;
-    Ok((saved, frame))
+    .await?;
+
+    run_blocking(move || {
+        let saved = crate::storage::save_capture(
+            &frame,
+            &options,
+            options.kind,
+            // The daemon outlives the copy, so it can serve the selection
+            // itself rather than spawning a helper — see `storage`'s module
+            // doc comment on why a Wayland "copy" needs somebody to stay
+            // alive.
+            crate::storage::ClipboardOwner::ThisProcess,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok((saved, frame))
+    })
+    .await
 }
 
 /// Runs a blocking closure without stalling the daemon's executor.
@@ -395,7 +438,7 @@ fn capture_and_save(
 /// See [`CaptureService::screenshot`]'s doc comment for the reasoning; this
 /// is factored out because Stage 8's window capture and Stage 16's colour
 /// picker will want the same treatment.
-async fn run_blocking<T, F>(work: F) -> Result<T, String>
+pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     T: Send + 'static,
@@ -581,15 +624,21 @@ impl CaptureService {
 
         // 1. Freeze. `--delay` is honoured here, before the overlay maps, so
         //    the frozen frame shows the delayed state rather than delaying
-        //    the *selection* — the countdown pill (`Self::screenshot`'s
-        //    `CountdownStarted` send, before this method is even called)
-        //    is what makes that wait visible as of Stage 8.
+        //    the *selection*. `shutter::take` also keeps the countdown and
+        //    the toasts out of the frozen frame, and has sent
+        //    `ScreenReleased` by the time it returns, so the toasts come
+        //    back before the overlay below maps and stay underneath it.
         let freeze_options = options.clone();
-        let (frame, output) = run_blocking(move || {
-            let backend = crate::capture::screencopy::ScreencopyBackend::new();
-            crate::capture::freeze_focused_output(&backend, &freeze_options)
-                .map_err(|err| err.to_string())
-        })
+        let (frame, output) = crate::shutter::take(
+            &self.events,
+            options.delay,
+            crate::capture::screencopy::wait_for_layers,
+            move || {
+                let backend = crate::capture::screencopy::ScreencopyBackend::new();
+                crate::capture::freeze_focused_output(&backend, &freeze_options)
+                    .map_err(|err| err.to_string())
+            },
+        )
         .await?;
 
         // 1b. Also resolve the focused window, best-effort (Stage 8) — see
@@ -1321,38 +1370,13 @@ impl CaptureService {
         let options = crate::cli::CaptureOptions::from_dbus_options(&kind, &options)
             .map_err(|err| zbus::fdo::Error::InvalidArgs(err.to_string()))?;
 
-        // **Stage 8.** Show the countdown pill *before* any of the blocking
-        // work below starts — this is the one place all three shot kinds
-        // (fullscreen, region — both interactive and `--geometry` — and
-        // window) funnel through, so it is the one place this event needs
-        // to be sent rather than three. `try_send`, never
-        // `.send().await`, for the same reason every other bridge in this
-        // file uses it: a full channel or a gone event loop degrades to "no
-        // visible countdown, capture anyway" rather than blocking (or
-        // failing) the reply. `--no-daemon` shots never reach this method at
-        // all, so they stay silent during their delay exactly as before —
-        // there is no surface to show a countdown *on*.
-        if options.delay > 0
-            && self
-                .events
-                .clone()
-                .try_send(DaemonEvent::CountdownStarted {
-                    seconds: options.delay,
-                })
-                .is_err()
-        {
-            eprintln!(
-                "skuggsja: daemon: could not show the delay countdown (channel full or \
-                 the daemon's event loop is gone) — capturing anyway"
-            );
-        }
-
         // **Stage 7.** A `region` shot with no explicit `geometry` is the
         // one kind that cannot be answered without asking the user, so it
         // takes the long way round: freeze the output, map the overlay, wait
         // for a rectangle, *then* crop and save. Everything else — a
         // fullscreen shot, or a region with `--geometry` — is still the
-        // single blocking call Stage 5 shipped. Both branches end in the
+        // straight line Stage 5 shipped. Both branches wait out the delay
+        // and clear the screen through `shutter::take`, and both end in the
         // same `(SavedCapture, Frame)`, so the signal/thumbnail/reply tail
         // below is shared rather than duplicated.
         let interactive_region =
@@ -1361,7 +1385,7 @@ impl CaptureService {
         let outcome = if interactive_region {
             self.interactive_region(options).await
         } else {
-            run_blocking(move || capture_and_save(&options)).await
+            capture_and_save(&self.events, options).await
         };
 
         let (saved, frame) = outcome.map_err(|err| {

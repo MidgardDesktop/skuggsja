@@ -548,6 +548,55 @@ fn read_window_screenshot_with_retry(path: &std::path::Path) -> Result<Vec<u8>, 
     })))
 }
 
+/// Every layer-shell surface of the daemon has a namespace that starts with
+/// this (`main.rs`: the app-wide one, and the two per-surface ones).
+const LAYER_NAMESPACE: &str = "saola-capture";
+
+/// How long [`wait_for_layers`] keeps asking, and how often.
+const LAYERS_LIMIT: Duration = Duration::from_millis(250);
+const LAYERS_POLL: Duration = Duration::from_millis(5);
+
+/// Waits until niri lists at most `expected` layer-shell surfaces of this
+/// program. Blocking.
+///
+/// The daemon has destroyed its countdown and toast surfaces by the time this
+/// is called, but the request may still be on its way: the capture uses a
+/// Wayland connection of its own, and nothing orders one connection's requests
+/// after another's. niri draws every screencopy from the surfaces it has at
+/// that moment, so once a surface is off this list it cannot be in the picture.
+///
+/// Without an answer from niri there is nothing to wait for, and the capture
+/// goes ahead.
+pub fn wait_for_layers(expected: usize) {
+    let deadline = Instant::now() + LAYERS_LIMIT;
+    while let Some(mapped) = niri_layer_count() {
+        if mapped <= expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "skuggsja: niri still shows {mapped} of this program's surfaces instead of \
+                 {expected} — the picture may contain the countdown or a notification"
+            );
+            return;
+        }
+        std::thread::sleep(LAYERS_POLL);
+    }
+}
+
+fn niri_layer_count() -> Option<usize> {
+    let mut socket = niri_ipc::socket::Socket::connect().ok()?;
+    match socket.send(niri_ipc::Request::Layers).ok()?.ok()? {
+        niri_ipc::Response::Layers(layers) => Some(
+            layers
+                .iter()
+                .filter(|layer| layer.namespace.starts_with(LAYER_NAMESPACE))
+                .count(),
+        ),
+        _ => None,
+    }
+}
+
 /// The currently focused window's niri id, or `None` if nothing is focused
 /// (a layer-shell surface has focus, the desktop is empty) or niri's IPC
 /// socket can't be reached — both read the same to a caller, which is why

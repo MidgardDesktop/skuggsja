@@ -5,17 +5,16 @@
 //!
 //! # Why this exists at all
 //!
-//! Before Stage 8, `--delay N` was honoured as a plain
-//! `std::thread::sleep` deep inside `capture::freeze_focused_output` /
-//! `capture::take_screenshot`, invisible to the user — the screen just sits
+//! Before Stage 8, `--delay N` was a wait with nothing to see: the screen sat
 //! there for N seconds with no feedback that anything is happening at all,
 //! which is exactly the "looks like nothing, isn't" shape CLAUDE.md's
 //! no-panic rule warns about (there the failure mode is a crash; here it's
 //! a user who assumes the keybind didn't register and presses it again).
-//! This module is the visible half of that wait. The *sleep itself* is
-//! unchanged and still lives in `capture/mod.rs` — this module never
-//! delays anything on its own, it only shows that a delay already in
-//! progress elsewhere is counting down.
+//! This module is the visible half of that wait. The wait itself lives in
+//! `shutter::take` — this module never delays anything on its own, it only
+//! shows that a delay already in progress elsewhere is counting down. The
+//! pill is removed before the picture is taken, by `main.rs`'s
+//! `Daemon::clear_screen`, not by its own clock alone.
 //!
 //! # Why a fourth surface lifecycle, and which one it is
 //!
@@ -70,7 +69,8 @@ pub struct Countdown {
 }
 
 impl Countdown {
-    /// Start (or restart) a `total`-second countdown, timed from `now`.
+    /// Start (or restart) a `total`-second countdown, timed from `now` — the
+    /// moment the wait itself began, so that both end together.
     /// Called once per delayed shot — see `dbus.rs`'s
     /// `DaemonEvent::CountdownStarted` and `main.rs`'s
     /// `Message::CountdownStarted` arm. Only ever called with `total >
