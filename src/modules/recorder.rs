@@ -51,10 +51,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capture::screencast::{CastControl, VideoFrame};
-use crate::encode::{EncoderSink, NegotiatedGuard};
+use crate::encode::{EncodeError, EncoderSink, NegotiatedGuard};
 
 /// How long the pump parks on the frame channel before waking to re-check the
 /// stop flag and the encoder's health.
@@ -160,8 +161,10 @@ pub enum StopOutcome {
 pub struct RecorderState<H> {
     phase: Phase,
     active: Option<H>,
-    /// Set by a stop that arrived during [`Phase::Starting`].
-    stop_pending: bool,
+    /// This recording's stop flag. A stop that arrives during
+    /// [`Phase::Starting`] sets it here; afterwards whoever holds
+    /// [`Self::stop_flag`] does.
+    stop: Arc<AtomicBool>,
     started_at: Option<Instant>,
     /// The last failure, kept so a `StopRecording` arriving just after an
     /// encoder death can report what actually happened rather than a bare
@@ -174,7 +177,7 @@ impl<H> Default for RecorderState<H> {
         Self {
             phase: Phase::Idle,
             active: None,
-            stop_pending: false,
+            stop: Arc::default(),
             started_at: None,
             last_error: None,
         }
@@ -223,10 +226,18 @@ impl<H> RecorderState<H> {
             return Err(RecorderError::AlreadyRecording);
         }
         self.phase = Phase::Starting;
-        self.stop_pending = false;
+        // A new flag, never the old one cleared: a stop meant for the last
+        // recording cannot reach this one.
+        self.stop = Arc::default();
         self.started_at = Some(now);
         self.last_error = None;
         Ok(())
+    }
+
+    /// The flag that says this recording should stop, from its start request
+    /// on. The start sequence hands it to everything that can block.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
     }
 
     /// Starting → Recording (or straight to Stopping if a stop arrived while
@@ -236,8 +247,7 @@ impl<H> RecorderState<H> {
             return StartOutcome::Cancelled;
         }
         self.active = Some(handle);
-        if self.stop_pending {
-            self.stop_pending = false;
+        if self.stop.load(Ordering::Acquire) {
             self.phase = Phase::Stopping;
             StartOutcome::StopImmediately
         } else {
@@ -251,7 +261,6 @@ impl<H> RecorderState<H> {
     pub fn start_failed(&mut self, why: impl Into<String>) {
         self.phase = Phase::Idle;
         self.active = None;
-        self.stop_pending = false;
         self.started_at = None;
         self.last_error = Some(why.into());
     }
@@ -262,7 +271,7 @@ impl<H> RecorderState<H> {
         match self.phase {
             Phase::Idle => Err(RecorderError::NotRecording),
             Phase::Starting => {
-                self.stop_pending = true;
+                self.stop.store(true, Ordering::Release);
                 Ok(StopOutcome::QueuedDuringStart)
             }
             Phase::Recording => {
@@ -291,7 +300,6 @@ impl<H> RecorderState<H> {
     /// caller can answer whoever was waiting on it.
     pub fn finished(&mut self, result: Result<(), String>) -> Option<H> {
         self.phase = Phase::Idle;
-        self.stop_pending = false;
         self.started_at = None;
         if let Err(why) = result {
             self.last_error = Some(why);
@@ -307,7 +315,8 @@ impl<H> RecorderState<H> {
 /// Why [`pump_frames`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PumpOutcome {
-    /// Somebody set the stop flag — the normal end of a recording.
+    /// Somebody set the stop flag — the normal end of a recording. That is
+    /// the user, or the supervisor once the compositor closed the cast.
     StopRequested,
     /// The PipeWire stream ended (the compositor closed the cast, the user
     /// closed the recorded window, the node went away).
@@ -393,6 +402,17 @@ fn seal_last_frame(sink: &mut dyn EncoderSink, last: Option<&VideoFrame>) {
     }
 }
 
+/// A stream failure still waiting on the control channel, if there is one.
+///
+/// For an end the user did not ask for: before calling it a normal finish, look
+/// whether something broke.
+pub fn unread_failure(control: &Receiver<CastControl>) -> Option<String> {
+    control.try_iter().find_map(|message| match message {
+        CastControl::Error(why) => Some(why),
+        CastControl::Negotiated(_) | CastControl::Ended => None,
+    })
+}
+
 /// The loop proper. Split out of [`pump_frames`] so the closing frame has
 /// exactly one place to be written, rather than one per `return`.
 #[allow(clippy::too_many_arguments)]
@@ -442,8 +462,12 @@ fn pump_until_done(
             Ok(frame) => {
                 // Nothing between here and `write_video` — see this module's
                 // doc comment on why latency here is PTS error.
-                if let Err(err) = sink.write_video(&frame.bytes) {
-                    return PumpOutcome::EncoderFailed(err.to_string());
+                match sink.write_video(&frame.bytes) {
+                    Ok(()) => {}
+                    // A stop that could not wait for this frame. The user
+                    // asked for it, so it is an ordinary end.
+                    Err(EncodeError::Interrupted) => return PumpOutcome::StopRequested,
+                    Err(err) => return PumpOutcome::EncoderFailed(err.to_string()),
                 }
                 written.fetch_add(1, Ordering::Relaxed);
                 // Kept — not copied — so the recording can be sealed with it
@@ -454,7 +478,15 @@ fn pump_until_done(
             }
             // Not a failure — see [`POLL_INTERVAL`] and CAPTURE-RESEARCH D8.
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return PumpOutcome::StreamEnded,
+            // The pw thread hangs up after a failure too, and this loop is
+            // normally parked right here when it does, so the reason is still
+            // unread on the control channel.
+            Err(RecvTimeoutError::Disconnected) => {
+                return match unread_failure(control) {
+                    Some(why) => PumpOutcome::StreamError(why),
+                    None => PumpOutcome::StreamEnded,
+                }
+            }
         }
 
         if last_health.elapsed() >= HEALTH_INTERVAL {
@@ -469,10 +501,9 @@ fn pump_until_done(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{EncodeError, VideoSpec};
+    use crate::encode::VideoSpec;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, sync_channel, SyncSender};
-    use std::sync::Arc;
 
     // -- the state machine --------------------------------------------
 
@@ -558,6 +589,24 @@ mod tests {
         assert_eq!(recorder.phase(), Phase::Stopping);
         assert_eq!(recorder.finished(Ok(())), Some(9));
         assert_eq!(recorder.phase(), Phase::Idle);
+    }
+
+    /// The start sequence can be stuck writing its first frame, so the stop
+    /// has to reach it there and not only once the start has landed.
+    #[test]
+    fn a_stop_during_start_is_visible_to_the_start_and_not_to_the_next_one() {
+        let mut recorder = state();
+        recorder.begin_start(Instant::now()).unwrap();
+        let stop = recorder.stop_flag();
+        assert!(!stop.load(Ordering::Acquire));
+
+        recorder.request_stop().unwrap();
+        assert!(stop.load(Ordering::Acquire));
+
+        recorder.start_failed("stopped");
+        recorder.begin_start(Instant::now()).unwrap();
+        assert!(!recorder.stop_flag().load(Ordering::Acquire));
+        assert_eq!(recorder.started(1), StartOutcome::Recording);
     }
 
     #[test]
@@ -989,6 +1038,40 @@ mod tests {
             None,
         );
         assert_eq!(outcome, PumpOutcome::StreamEnded);
+    }
+
+    /// The PipeWire thread reports a failure and then hangs up, usually while
+    /// the pump is waiting for a frame. The hang-up must not hide the reason.
+    #[test]
+    fn a_failure_followed_by_a_hang_up_is_reported_as_the_failure() {
+        let (frames_tx, frames_rx) = channel::<VideoFrame>();
+        let (control_tx, control_rx) = channel();
+        let mut sink = FakeSink::new();
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Well inside one POLL_INTERVAL: the pump is parked by now.
+                std::thread::sleep(POLL_INTERVAL / 5);
+                control_tx
+                    .send(CastControl::Error("the connection was lost".to_string()))
+                    .unwrap();
+                drop(frames_tx);
+            });
+            pump_frames(
+                &frames_rx,
+                &control_rx,
+                &mut sink,
+                &AtomicBool::new(false),
+                &AtomicU64::new(0),
+                &guard_for(4, 4),
+                None,
+            )
+        });
+
+        assert_eq!(
+            outcome,
+            PumpOutcome::StreamError("the connection was lost".to_string())
+        );
     }
 
     /// A mid-stream renegotiation to a different size cannot be honoured

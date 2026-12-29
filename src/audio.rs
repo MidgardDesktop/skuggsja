@@ -62,9 +62,12 @@
 //! stop writing. Stage 13's live testing drove exactly this case — see the
 //! handoff.
 
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use crate::config::AudioSource;
+use crate::encode::ffmpeg_cli::{output_bounded, ANSWER_WAIT};
 use crate::encode::AudioSpec;
 
 /// `-itsoffset` applied to every pulse input by default, in seconds.
@@ -410,7 +413,8 @@ fn resolve_system(
 /// it through `dbus::run_blocking`, never on the executor.
 ///
 /// Never fails: an ffmpeg that cannot enumerate (not installed, built without
-/// `--enable-libpulse`, no audio server running) simply yields empty lists,
+/// `--enable-libpulse`, no audio server running, or one that does not answer
+/// within [`ANSWER_WAIT`]) simply yields empty lists,
 /// which [`plan_audio`] already turns into the video-only degradation with a
 /// warning. That is the whole no-panic story for this path — there is no
 /// second error type to handle.
@@ -418,38 +422,61 @@ fn resolve_system(
 /// `want_sinks` skips the second spawn for `--audio mic`, which has no use
 /// for the sink list.
 pub fn query_devices(want_sources: bool, want_sinks: bool) -> PulseDevices {
+    query_devices_with(Path::new("ffmpeg"), want_sources, want_sinks, ANSWER_WAIT)
+}
+
+/// [`query_devices`] with the program and the time limit as arguments.
+fn query_devices_with(
+    program: &Path,
+    want_sources: bool,
+    want_sinks: bool,
+    limit: Duration,
+) -> PulseDevices {
+    let ask = |wanted: bool, flag: &str| {
+        if wanted {
+            list_devices(program, flag, limit)
+        } else {
+            Some(Vec::new())
+        }
+    };
+    // Without an answer to the first question the second is not asked: the
+    // sinks are no use without the sources, and it would only wait again.
+    let Some(sources) = ask(want_sources, "-sources") else {
+        return PulseDevices::default();
+    };
     PulseDevices {
-        sources: if want_sources {
-            list_devices("-sources")
-        } else {
-            Vec::new()
-        },
-        sinks: if want_sinks {
-            list_devices("-sinks")
-        } else {
-            Vec::new()
-        },
+        sources,
+        sinks: ask(want_sinks, "-sinks").unwrap_or_default(),
     }
 }
 
-/// One `ffmpeg -sources pulse` / `ffmpeg -sinks pulse` run, parsed.
-fn list_devices(flag: &str) -> Vec<PulseDevice> {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", flag, "pulse"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-
-    let Ok(output) = output else {
-        eprintln!("skuggsja: audio: could not run `ffmpeg {flag} pulse` to list devices");
-        return Vec::new();
+/// One `ffmpeg -sources pulse` / `ffmpeg -sinks pulse` run, parsed. `None`
+/// means ffmpeg did not answer within `limit`.
+fn list_devices(program: &Path, flag: &str, limit: Duration) -> Option<Vec<PulseDevice>> {
+    let mut command = Command::new(program);
+    command.args(["-hide_banner", flag, "pulse"]);
+    let stdout = match output_bounded(&mut command, limit) {
+        Ok(Some((_, stdout))) => stdout,
+        Ok(None) => {
+            eprintln!(
+                "skuggsja: audio: `ffmpeg {flag} pulse` did not answer within {limit:?} — \
+                 going on without its devices"
+            );
+            return None;
+        }
+        Err(err) => {
+            eprintln!(
+                "skuggsja: audio: could not run `ffmpeg {flag} pulse` to list devices: {err}"
+            );
+            return Some(Vec::new());
+        }
     };
 
     // Not checked for success: ffmpeg exits 0 even for a device type it does
     // not have, printing nothing — so "no parsed lines" is the real signal
     // and an exit status adds nothing. Lossy UTF-8 because a device
     // description is server-supplied text this process should never reject.
-    parse_device_list(&String::from_utf8_lossy(&output.stdout))
+    Some(parse_device_list(&String::from_utf8_lossy(&stdout)))
 }
 
 /// Parse ffmpeg's device-list output.
@@ -504,6 +531,7 @@ fn parse_device_list(text: &str) -> Vec<PulseDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::ffmpeg_cli::fakes::TempDir;
 
     // -- parsing -------------------------------------------------------
 
@@ -867,5 +895,42 @@ Auto-detected sinks for pulse:
             "audio from alsa_input.pci-0000_07_00.6.analog-stereo + \
              alsa_output.pci-0000_07_00.6.analog-stereo.monitor"
         );
+    }
+
+    // -- asking ffmpeg -------------------------------------------------
+
+    #[test]
+    fn a_device_list_that_never_comes_means_recording_without_sound() {
+        let dir = TempDir::new("devices-stuck");
+        let program = dir.program("exec sleep 20");
+
+        let started = std::time::Instant::now();
+        let devices = query_devices_with(&program, true, true, Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let plan = plan_audio(
+            AudioSource::Both,
+            &devices,
+            &AudioOverrides::default(),
+            DEFAULT_SYNC_OFFSET,
+        );
+        assert_eq!(plan.spec, None);
+        let warning = plan.warning().unwrap();
+        assert!(warning.contains("recording video only"), "{warning}");
+    }
+
+    #[test]
+    fn a_device_list_that_comes_is_read() {
+        let dir = TempDir::new("devices-listed");
+        let program = dir.program(&format!("cat <<'END'\n{LIVE_SOURCES}END"));
+
+        let devices = query_devices_with(&program, true, false, Duration::from_secs(5));
+
+        assert_eq!(devices.sources, parse_device_list(LIVE_SOURCES));
+        assert!(!devices.sources.is_empty());
     }
 }

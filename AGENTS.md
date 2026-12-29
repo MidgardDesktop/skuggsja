@@ -817,7 +817,7 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 - **Recording state lives in the daemon** and survives window closes; the
   PipeWire thread never blocks on the encoder (bounded channel, drop + log).
   **Real as of Stage 10 for everything up to the encoder**
-  (`capture/screencast.rs`), with three rules Stage 11+ must not rediscover:
+  (`capture/screencast.rs`), with four rules later work must not rediscover:
   - **The pw main loop is a plain OS thread and everything PipeWire stays
     inside it.** `MainLoopRc`/`ContextRc`/`CoreRc`/`StreamBox` are all `Rc`
     and therefore not `Send`. Two channels cross the boundary outward
@@ -836,6 +836,21 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     session the compositor already closed** (CAPTURE-RESEARCH D8) —
     `CastSession::closed()` is a non-blocking poll of the retained
     `Session.Closed` signal stream, and `close()` consults it first.
+  - **A recording ends with its source** (issue #37). The compositor closing
+    the cast is a clean finish, noticed twice over: the supervisor in `dbus.rs`
+    waits on `CastSession::wait_closed()` and sets the stop flag, and the pw
+    thread quits when the cast's node leaves PipeWire's registry. A stream that
+    goes `Unconnected` (PipeWire died) ends it as a failure; `Paused` never
+    ends it, because every change of format passes through it. Keep both
+    `DONT_RECONNECT` and `node.dont-fallback` on the stream: without them the
+    session manager links it to another video source, whose frames then land in
+    the file. The first covers a stream that was already linked, the second a
+    node that was gone before the first link. An end the user did not ask for
+    reads any waiting `CastControl::Error` (`recorder::unread_failure`) before
+    it counts as a clean finish. `capture/screencast/fakes.rs` has the private
+    PipeWire and the fake compositor that test this; those tests skip where
+    `pipewire`, `wireplumber` or `dbus-daemon` is not installed (CI has only
+    the libraries).
   - **Subscribe before `Start`.** `PipeWireStreamAdded` fires ~immediately
     after `Start`; subscribing afterwards loses the race. `Session.Closed`
     is subscribed even earlier, because a bad `RecordWindow` id is accepted
@@ -863,6 +878,16 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     That one transition is the whole defence against two concurrent
     recordings. Stop-while-starting is therefore expressible (the stop is
     remembered; the start unwinds itself on arrival) and was driven live.
+  - **No wait on ffmpeg is unbounded** (issue #38). A frame goes through a
+    non-blocking pipe: 10 s without a byte taken kills ffmpeg and reports that
+    it stopped responding, and a stop gives the frame in flight 2 s more. A
+    frame cut short closes the pipe, so nothing can follow it. The stop flag
+    exists from `begin_start` on (`RecorderState::stop_flag`), so a stop also
+    reaches the first frame. `ffmpeg -version` and the device lists get 5 s
+    each (`ffmpeg_cli::output_bounded`; no device list means no sound, with
+    the usual warning). Never call `Child::wait`, `Command::output` or a
+    blocking `write_all` on the recording path. The tests use shell scripts in
+    place of ffmpeg (`ffmpeg_cli::fakes`).
   - **A mid-recording renegotiation is fatal, on purpose.** ffmpeg's
     `-video_size` is fixed for a process's life and the raw pipe carries no
     framing, so a second `param_changed` at a different size would shear the
