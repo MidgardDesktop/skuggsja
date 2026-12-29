@@ -28,6 +28,8 @@
 //!    answer), and whatever waits for it then holds up the stop, and every
 //!    later recording. Frames go through a non-blocking pipe, short questions
 //!    through [`output_bounded`], and a kill through [`kill_bounded`].
+//!    Finishing the file is limited by progress rather than by the clock
+//!    ([`wait_for_finish`]).
 //! 4. **The VAAPI device is discovered, never assumed.** See
 //!    [`choose_encoder`] and CAPTURE-RESEARCH D6's 2026-08-08 amendment.
 
@@ -66,13 +68,37 @@ const PROBE_SIZE: u32 = 256;
 /// as unsupported. A wedged GPU must not wedge the daemon.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long [`FfmpegSink::finish`] waits after closing stdin before
-/// escalating to SIGINT. Generous because an MP4 `+faststart` rewrite of a
-/// long recording happens entirely inside this window.
-const FINISH_WAIT: Duration = Duration::from_secs(30);
+/// How long [`FfmpegSink::finish`] waits for ffmpeg once stdin is closed. A
+/// parameter for the same reason as [`WriteLimits`].
+///
+/// An ffmpeg that is getting somewhere is left alone: no SIGINT and no SIGKILL,
+/// however long the file takes.
+#[derive(Debug, Clone, Copy)]
+struct FinishLimits {
+    /// Time without progress before ffmpeg counts as stuck and gets SIGINT.
+    stall: Duration,
+    /// Time it gets after SIGINT before SIGKILL, unless it moves again.
+    sigint_grace: Duration,
+    /// Time in which the output file did not change before ffmpeg counts as
+    /// stuck, whatever else it is doing. It ends an ffmpeg that stays a little
+    /// busy without ever getting the recording written.
+    unwritten: Duration,
+    /// CPU time that counts as progress, for a software encoder that works
+    /// through its queue without reading or writing. Less than this is a
+    /// thread waking up now and then.
+    cpu: Duration,
+}
 
-/// How long the SIGINT escalation gets before SIGKILL.
-const SIGINT_WAIT: Duration = Duration::from_secs(10);
+const FINISH_LIMITS: FinishLimits = FinishLimits {
+    stall: Duration::from_secs(10),
+    sigint_grace: Duration::from_secs(3),
+    unwritten: Duration::from_secs(300),
+    cpu: Duration::from_secs(1),
+};
+
+/// The status ffmpeg exits with when a signal made it stop, after it completed
+/// the file.
+const FFMPEG_STOPPED_BY_SIGNAL: i32 = 255;
 
 /// How long the two short questions, `ffmpeg -version` and the audio device
 /// list, may take. Both answer in well under a second.
@@ -285,6 +311,27 @@ fn run_probe(device: &Path, encoder: VideoEncoder) -> bool {
     }
 }
 
+/// Can `program` write the hybrid fragmented MP4 the `h264` preset asks for?
+/// Older ones fail on the option with a message that names neither it nor the
+/// version, so this is asked before anything starts.
+fn ensure_recoverable_mp4(program: &Path, limit: Duration) -> Result<(), EncodeError> {
+    let help = output_bounded(
+        Command::new(program).args(["-hide_banner", "-h", "muxer=mp4"]),
+        limit,
+    );
+    match help {
+        Ok(Some((_, text))) if String::from_utf8_lossy(&text).contains("hybrid_fragmented") => {
+            Ok(())
+        }
+        Ok(Some(_)) => Err(EncodeError::FfmpegTooOld),
+        Ok(None) => Err(EncodeError::NotResponding {
+            doing: "listing its MP4 options",
+            after: limit,
+        }),
+        Err(_) => Err(EncodeError::FfmpegMissing),
+    }
+}
+
 /// Resolve `preset` to a concrete encoder and device on *this* machine.
 ///
 /// `requested` is `config.toml`'s `vaapi-device` override. A node that
@@ -297,6 +344,9 @@ pub fn choose_encoder(
     requested: Option<&Path>,
 ) -> Result<EncoderChoice, EncodeError> {
     ensure_ffmpeg_available()?;
+    if preset == EncodePreset::H264 {
+        ensure_recoverable_mp4(Path::new("ffmpeg"), ANSWER_WAIT)?;
+    }
 
     let devices = match requested {
         Some(path) if path.exists() => vec![path.to_path_buf()],
@@ -339,6 +389,12 @@ pub struct FfmpegSink {
     /// The recording's stop flag, read while a frame waits for ffmpeg.
     stop: Arc<AtomicBool>,
     limits: WriteLimits,
+    finish_limits: FinishLimits,
+    /// [`io_counters`], replaced in tests.
+    read_io: fn(u32) -> Option<[u64; 4]>,
+    /// Whether CPU time is a sign of progress: only when the CPU is what
+    /// encodes. A hardware encoder's driver can spin while it is hung.
+    cpu_counts: bool,
     /// Why there is no more stdin, for every later call to repeat.
     stalled: bool,
     interrupted: bool,
@@ -432,6 +488,9 @@ impl FfmpegSink {
             frame_len: spec.video.frame_len(),
             stop,
             limits,
+            finish_limits: FINISH_LIMITS,
+            read_io: io_counters,
+            cpu_counts: !choice.encoder.is_vaapi(),
             stalled: false,
             interrupted: false,
         };
@@ -532,6 +591,89 @@ impl FfmpegSink {
             std::thread::sleep(WAIT_POLL);
         }
         let _ = handle.join();
+    }
+
+    /// Wait for an ffmpeg whose stdin is closed, without ever giving up on one
+    /// that is still working: writing out a long recording to a slow disk has
+    /// no useful time limit.
+    ///
+    /// A stuck one gets SIGINT first, ffmpeg's graceful stop, which lets it
+    /// complete the file if it can still move (a sound server that stopped
+    /// answering, say). Writing `q` to stdin, the other documented way, is
+    /// impossible here: stdin *is* the video pipe.
+    fn wait_for_finish(&self, child: &mut Child) -> FinishEnd {
+        let limits = self.finish_limits;
+        let pid = child.id();
+        let cpu = || self.cpu_counts.then(|| cpu_time(pid)).flatten();
+        let mut io_seen = (self.read_io)(pid);
+        let mut cpu_seen = cpu();
+        let mut file_seen = file_state(&self.path);
+        let mut progress = Instant::now();
+        let mut written = progress;
+        let mut interrupted: Option<(Instant, Duration)> = None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return FinishEnd {
+                        status: Some(status),
+                        stuck_for: interrupted.map(|(_, limit)| limit),
+                    }
+                }
+                Err(_) => {
+                    return FinishEnd {
+                        status: None,
+                        stuck_for: interrupted.map(|(_, limit)| limit),
+                    }
+                }
+                Ok(None) => {}
+            }
+
+            // Counters the kernel will not give say nothing either way, so
+            // only the output file is left to judge by.
+            let io = (self.read_io)(pid);
+            let cpu_now = cpu();
+            let worked = matches!((cpu_now, cpu_seen), (Some(now), Some(seen))
+                if now.saturating_sub(seen) >= limits.cpu);
+            if io.is_none() || io != io_seen || worked {
+                io_seen = io;
+                cpu_seen = cpu_now;
+                progress = Instant::now();
+            }
+            let file = file_state(&self.path);
+            if file != file_seen {
+                file_seen = file;
+                written = Instant::now();
+            }
+
+            let idle = progress.elapsed();
+            let unwritten = written.elapsed();
+            match interrupted {
+                None if idle >= limits.stall || unwritten >= limits.unwritten => {
+                    let limit = if idle >= limits.stall {
+                        limits.stall
+                    } else {
+                        limits.unwritten
+                    };
+                    eprintln!(
+                        "skuggsja: encode: ffmpeg is stuck finishing the file — sending SIGINT"
+                    );
+                    send_sigint(child);
+                    interrupted = Some((Instant::now(), limit));
+                }
+                Some((sent, limit))
+                    if sent.elapsed() >= limits.sigint_grace
+                        && (idle >= limits.stall + limits.sigint_grace
+                            || unwritten >= limits.unwritten + limits.sigint_grace) =>
+                {
+                    return FinishEnd {
+                        status: None,
+                        stuck_for: Some(limit),
+                    };
+                }
+                _ => {}
+            }
+            std::thread::sleep(WAIT_POLL);
+        }
     }
 
     /// Kill (SIGKILL) and reap. Infallible on purpose — everything that calls
@@ -649,48 +791,48 @@ impl EncoderSink for FfmpegSink {
             return Err(err);
         };
 
-        // 2. Wait. An MP4 `+faststart` rewrite lives entirely inside this
-        //    window, which is why it is generous.
-        let mut status = wait_bounded(&mut child, FINISH_WAIT);
+        // 2. Wait for as long as ffmpeg is getting somewhere.
+        let end = self.wait_for_finish(&mut child);
 
-        // 3. Escalate. Stage 13's `-f pulse` input never EOFs
-        //    (CAPTURE-RESEARCH §4.3), so stdin closing will not be enough
-        //    then; SIGINT is ffmpeg's documented graceful stop and makes it
-        //    finalize the file properly. Writing `q` to stdin — the other
-        //    documented way — is impossible here: stdin *is* the video pipe.
-        if status.is_none() {
-            eprintln!(
-                "skuggsja: encode: ffmpeg did not exit within {FINISH_WAIT:?} of stdin \
-                 closing — sending SIGINT"
-            );
-            send_sigint(&child);
-            status = wait_bounded(&mut child, SIGINT_WAIT);
-        }
-
-        // 4. Give up gracefully.
-        if status.is_none() {
-            eprintln!("skuggsja: encode: ffmpeg ignored SIGINT — killing it");
-            status = kill_bounded(child);
-        }
+        // 3. Give up.
+        let status = match end.status {
+            Some(status) => Some(status),
+            None => {
+                eprintln!("skuggsja: encode: ffmpeg made no progress after SIGINT — killing it");
+                kill_bounded(child)
+            }
+        };
 
         self.join_drain();
 
-        match status {
-            Some(status) if status.success() => {
-                match std::fs::metadata(&self.path).map(|meta| meta.len()) {
-                    Ok(0) | Err(_) => {
-                        self.discard_if_empty();
-                        Err(EncodeError::EmptyOutput(self.path.clone()))
-                    }
-                    Ok(_) => Ok(self.path.clone()),
+        let completed = status.is_some_and(|status| {
+            status.success()
+                || (end.stuck_for.is_some()
+                    && status.code() == Some(FFMPEG_STOPPED_BY_SIGNAL)
+                    && !failed_to_write(&self.tail_lines()))
+        });
+        if completed {
+            return match std::fs::metadata(&self.path).map(|meta| meta.len()) {
+                Ok(0) | Err(_) => {
+                    self.discard_if_empty();
+                    Err(EncodeError::EmptyOutput(self.path.clone()))
+                }
+                Ok(_) => Ok(self.path.clone()),
+            };
+        }
+        // A status of its own is ffmpeg's answer; dying of a signal after it
+        // got stuck is ours.
+        let err = match end.stuck_for {
+            Some(after) if status.and_then(|status| status.code()).is_none() => {
+                EncodeError::NotResponding {
+                    doing: "finishing the file",
+                    after,
                 }
             }
-            other => {
-                let err = self.died(other);
-                self.discard_if_empty();
-                Err(err)
-            }
-        }
+            _ => self.died(status),
+        };
+        self.discard_if_empty();
+        Err(err)
     }
 
     fn abort(mut self: Box<Self>) {
@@ -774,6 +916,65 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
         }
         std::thread::sleep(WAIT_POLL);
     }
+}
+
+/// How [`FfmpegSink::wait_for_finish`] ended.
+struct FinishEnd {
+    /// `None` when ffmpeg has to be killed.
+    status: Option<ExitStatus>,
+    /// Set when ffmpeg got stuck and was sent SIGINT: the limit it ran into.
+    stuck_for: Option<Duration>,
+}
+
+/// Did ffmpeg say that it could not write the file? Its exit status does not
+/// tell once a signal was involved.
+fn failed_to_write(tail: &[String]) -> bool {
+    const SIGNS: [&str; 4] = [
+        "Error writing trailer",
+        "Error closing file",
+        "Error muxing",
+        "No space left on device",
+    ];
+    tail.iter()
+        .any(|line| SIGNS.iter().any(|sign| line.contains(sign)))
+}
+
+/// The output file's size and last change.
+fn file_state(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// The CPU time all threads of `pid` have used.
+fn cpu_time(pid: u32) -> Option<Duration> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The program's name is in brackets and may hold spaces; utime and stime
+    // are the 12th and 13th fields after it.
+    let mut fields = text.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let ticks = fields.next()?.parse::<u64>().ok()? + fields.next()?.parse::<u64>().ok()?;
+    // SAFETY: `sysconf` takes a constant and returns an integer.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    Some(Duration::from_millis(
+        ticks.saturating_mul(1000).checked_div(per_second)?,
+    ))
+}
+
+/// How much `pid` has read and written so far: bytes through system calls and
+/// bytes to and from storage. `None` when the kernel will not say, which
+/// counts as no progress.
+fn io_counters(pid: u32) -> Option<[u64; 4]> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .and_then(|value| value.parse().ok())
+    };
+    Some([
+        field("rchar")?,
+        field("wchar")?,
+        field("read_bytes")?,
+        field("write_bytes")?,
+    ])
 }
 
 /// SIGKILL and reap, in bounded time. `None` means the kernel has not let go
@@ -1089,6 +1290,248 @@ mod tests {
 
         let path = Box::new(sink).finish().unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().len(), FRAME as u64);
+    }
+
+    // -- finishing the file --------------------------------------------
+
+    const TEST_FINISH: FinishLimits = FinishLimits {
+        stall: Duration::from_millis(600),
+        sigint_grace: Duration::from_millis(300),
+        unwritten: Duration::from_secs(60),
+        cpu: Duration::from_millis(30),
+    };
+
+    /// A shell script that ends like ffmpeg after `body`: status 255 if it got
+    /// a SIGINT on the way, with the file complete.
+    fn like_ffmpeg(body: &str) -> String {
+        format!("s=0; trap 's=255' INT\nfor out; do :; done\n{body}\nexit $s")
+    }
+
+    #[test]
+    fn an_ffmpeg_still_writing_is_never_interrupted_while_finishing() {
+        let dir = fakes::TempDir::new("finishing");
+        // Writes for far longer than every limit.
+        let body = like_ffmpeg(
+            "cat >/dev/null\nfor i in $(seq 30); do echo x >>\"$out\"; sleep 0.1; done\n\
+             [ $s = 0 ] || echo interrupted >>\"$out\"",
+        );
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+
+        let started = Instant::now();
+        let path = Box::new(sink).finish().unwrap();
+
+        assert!(started.elapsed() > 2 * TEST_FINISH.stall);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "x\n".repeat(30));
+    }
+
+    #[test]
+    fn a_file_completed_after_sigint_is_reported_as_saved() {
+        let dir = fakes::TempDir::new("recovered");
+        // Silent past the stall limit, then finishes the file.
+        let body = like_ffmpeg("cat >/dev/null; sleep 1\necho $s >\"$out\"");
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = FinishLimits {
+            sigint_grace: Duration::from_secs(2),
+            ..TEST_FINISH
+        };
+
+        let path = Box::new(sink).finish().unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "255\n");
+    }
+
+    #[test]
+    fn a_write_error_after_sigint_is_still_an_error() {
+        let dir = fakes::TempDir::new("trailer");
+        let body = like_ffmpeg(
+            "cat >/dev/null; sleep 1\necho x >\"$out\"\n\
+             echo 'Error writing trailer: No space left on device' >&2",
+        );
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = FinishLimits {
+            sigint_grace: Duration::from_secs(2),
+            ..TEST_FINISH
+        };
+
+        let err = Box::new(sink).finish().unwrap_err();
+
+        assert!(err.to_string().contains("No space left"), "{err}");
+    }
+
+    #[test]
+    fn an_ffmpeg_whose_io_cannot_be_read_is_not_cut_off() {
+        let dir = fakes::TempDir::new("no-io");
+        let body = like_ffmpeg("cat >/dev/null; sleep 3\necho $s >\"$out\"");
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+        sink.read_io = |_| None;
+
+        let path = Box::new(sink).finish().unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "0\n");
+    }
+
+    /// Busy for a few seconds without reading or writing anything.
+    const SPIN: &str = "i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done";
+
+    #[test]
+    fn a_software_encoder_busy_without_io_is_not_cut_off() {
+        let dir = fakes::TempDir::new("busy");
+        let body = like_ffmpeg(&format!("cat >/dev/null; {SPIN}\necho $s >\"$out\""));
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+
+        let started = Instant::now();
+        let path = Box::new(sink).finish().unwrap();
+
+        assert!(started.elapsed() > TEST_FINISH.stall + TEST_FINISH.sigint_grace);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "0\n");
+    }
+
+    #[test]
+    fn cpu_time_does_not_excuse_a_hardware_encoder() {
+        let dir = fakes::TempDir::new("spinning");
+        let body = format!("trap '' INT; cat >/dev/null; {SPIN}; {SPIN}; {SPIN}");
+        let mut sink = fake_sink(&dir, &body, TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+        sink.cpu_counts = false;
+
+        let err = Box::new(sink).finish().unwrap_err();
+
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+
+    #[test]
+    fn an_ffmpeg_that_moves_but_never_writes_the_file_is_ended() {
+        let dir = fakes::TempDir::new("trickle");
+        let body = "trap '' INT; cat >/dev/null\n\
+                    for i in $(seq 200); do echo x >/dev/null; sleep 0.1; done";
+        let mut sink = fake_sink(&dir, body, TEST_LIMITS);
+        sink.finish_limits = FinishLimits {
+            unwritten: Duration::from_secs(1),
+            ..TEST_FINISH
+        };
+
+        let started = Instant::now();
+        let err = Box::new(sink).finish().unwrap_err();
+
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+
+    #[test]
+    fn an_ffmpeg_older_than_8_is_refused_for_mp4_by_name() {
+        let dir = fakes::TempDir::new("old");
+        let old = dir.program("echo '     faststart  E..  Run a second pass'");
+        let new = dir.program("echo '     hybrid_fragmented  E..  For recoverability'");
+
+        let err = ensure_recoverable_mp4(&old, PROMPT).unwrap_err();
+        assert!(err.to_string().contains("ffmpeg 8.0 or newer"), "{err}");
+        ensure_recoverable_mp4(&new, PROMPT).unwrap();
+    }
+
+    #[test]
+    fn an_ffmpeg_stuck_before_the_stop_is_reported_as_not_responding() {
+        let dir = fakes::TempDir::new("stuck-stop");
+        let mut sink = fake_sink(&dir, "trap '' INT\nexec sleep 20", TEST_LIMITS);
+        sink.finish_limits = TEST_FINISH;
+        sink.stop.store(true, Ordering::Release);
+        let cut = sink.write_video(&vec![0; FRAME]).unwrap_err();
+        assert!(matches!(cut, EncodeError::Interrupted), "{cut}");
+
+        let started = Instant::now();
+        let err = Box::new(sink).finish().unwrap_err();
+
+        assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+
+    #[test]
+    fn a_stuck_ffmpeg_ends_within_about_fifteen_seconds_of_a_stop() {
+        // A stuck ffmpeg neither reads, writes nor uses the CPU.
+        let worst =
+            WRITE_LIMITS.stop_grace + FINISH_LIMITS.stall + FINISH_LIMITS.sigint_grace + KILL_WAIT;
+        assert!(worst <= Duration::from_secs(17), "{worst:?}");
+    }
+
+    /// A real ffmpeg with the recording's own MP4 options, fed generated
+    /// frames and encoding on the CPU.
+    #[test]
+    fn an_mp4_cut_off_by_a_killed_ffmpeg_still_decodes() {
+        if let Err(err) = ensure_recoverable_mp4(Path::new("ffmpeg"), ANSWER_WAIT) {
+            eprintln!("skipped: {err}");
+            return;
+        }
+        let dir = fakes::TempDir::new("mp4");
+
+        for kill in [true, false] {
+            let path = dir.path().join(format!("kill-{kill}.mp4"));
+            record_generated(&path, kill);
+
+            // A cut file may end inside a packet, which only the finished one
+            // is not allowed to.
+            let strict: &[&str] = if kill { &[] } else { &["-xerror"] };
+            let (status, frames) = output_bounded(
+                Command::new("ffmpeg")
+                    .args(["-v", "error"])
+                    .args(strict)
+                    .arg("-i")
+                    .arg(&path)
+                    .args(["-f", "framemd5", "-"]),
+                PROBE_TIMEOUT,
+            )
+            .unwrap()
+            .unwrap();
+            let decoded = String::from_utf8_lossy(&frames)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .count();
+            assert!(kill || status.success(), "the finished file: {status}");
+            // 3 s at 20 frames a second; the last fragment may be lost.
+            assert!(decoded >= 20, "kill={kill}: {decoded} frames");
+        }
+    }
+
+    fn record_generated(path: &Path, kill: bool) {
+        let spec = RecordSpec {
+            video: super::super::VideoSpec::new(SIDE, SIDE),
+            audio: None,
+            preset: EncodePreset::H264,
+            path: path.to_path_buf(),
+        };
+        let choice = EncoderChoice {
+            encoder: VideoEncoder::LibSvtAv1,
+            vaapi_device: None,
+        };
+        // ffmpeg's own MPEG-4 encoder in place of the preset's: every build
+        // has it, and it holds no frames back.
+        let mut args = ffmpeg_args(&spec, &choice, "error");
+        let codec = args.iter().position(|arg| arg == "-c:v").unwrap();
+        let end = args.iter().position(|arg| arg == "-g").unwrap();
+        args.splice(codec + 1..end, ["mpeg4".to_string()]);
+
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut frame = vec![0; FRAME];
+        for number in 0..60u8 {
+            frame.fill(number * 4);
+            stdin.write_all(&frame).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if kill {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        } else {
+            drop(stdin);
+            let status = wait_bounded(&mut child, PROBE_TIMEOUT).unwrap();
+            assert!(status.success(), "{status}");
+        }
     }
 
     #[test]

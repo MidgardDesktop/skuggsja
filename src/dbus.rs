@@ -1580,8 +1580,8 @@ impl CaptureService {
     /// `StopRecording() -> s` — the saved recording's path. **Real as of
     /// Stage 11.**
     ///
-    /// Blocks until ffmpeg has flushed and the cast is torn down, which for a
-    /// long MP4 (`+faststart` rewrites the whole file) can be seconds. That is
+    /// Blocks until ffmpeg has flushed and the cast is torn down, which on a
+    /// slow disk can be seconds. That is
     /// the same "a method may legitimately take a while" contract
     /// `Screenshot`'s interactive region already established, and for the same
     /// reason it is safe: zbus dispatches each call on its own task, so
