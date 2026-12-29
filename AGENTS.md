@@ -669,8 +669,14 @@ stacking a second exclusive-keyboard surface.
 **`StopRecording` blocks too, for the same reason and with the same
 safety** (Stage 11): it does not return until ffmpeg has flushed and the cast
 is torn down, so its reply *is* the saved path. Measured at ~0.22 s for a
-10 s Matroska recording; an MP4 is slower because `+faststart` rewrites the
-whole file, which is why `FINISH_WAIT` is 30 s before the SIGINT escalation.
+10 s Matroska recording. There is no fixed limit on finishing the file:
+ffmpeg is left alone while its `/proc/<pid>/io` counters move, gets SIGINT
+after 10 s without progress (or 30 s in all, for an audio input that never
+ends) and SIGKILL after 3 s more without progress
+(`ffmpeg_cli::FINISH_LIMITS`). The `h264` preset writes a hybrid fragmented
+MP4 (`+hybrid_fragmented`, one fragment a second, **ffmpeg 8.0 or later**): a
+file cut short still plays, and a finished one is an ordinary MP4. Do not add
+`+faststart` back; it rewrites the whole file after the last frame.
 `StartRecording`, by contrast, returns as soon as the recording is **live**
 (negotiated, ffmpeg spawned, first frame written) — ~0.33 s measured, most of
 it the VAAPI device probe on a cold daemon.

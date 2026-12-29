@@ -396,8 +396,8 @@ fn seal_last_frame(sink: &mut dyn EncoderSink, last: Option<&VideoFrame>) {
     };
     if let Err(err) = sink.write_video(&frame.bytes) {
         eprintln!(
-            "skuggsja: recorder: could not write the closing frame ({err}) — the recording \
-             is saved, but its video may be shorter than its audio"
+            "skuggsja: recorder: could not write the closing frame ({err}) — the video may \
+             end at the last change on screen, before the stop"
         );
     }
 }
@@ -464,8 +464,9 @@ fn pump_until_done(
                 // doc comment on why latency here is PTS error.
                 match sink.write_video(&frame.bytes) {
                     Ok(()) => {}
-                    // A stop that could not wait for this frame. The user
-                    // asked for it, so it is an ordinary end.
+                    // A stop that could not wait for this frame. It was asked
+                    // for (by the user, or the supervisor once the compositor
+                    // closed the cast), so it is an ordinary end.
                     Err(EncodeError::Interrupted) => return PumpOutcome::StopRequested,
                     Err(err) => return PumpOutcome::EncoderFailed(err.to_string()),
                 }

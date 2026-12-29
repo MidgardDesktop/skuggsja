@@ -31,7 +31,7 @@ Release tags are `v<version>`, such as `v0.1.0-dev.2`. A package version cannot 
 
 ### Build from source code
 
-These tools are needed: Rust 1.70 or later, ffmpeg, libwayland-dev, libxkbcommon-dev, libpipewire-0.3-dev, and clang.
+These tools are needed: Rust 1.70 or later, ffmpeg 8.0 or later, libwayland-dev, libxkbcommon-dev, libpipewire-0.3-dev, and clang.
 
 ```sh
 cargo build --release
@@ -144,7 +144,7 @@ png-also = false
 video-preset = "hevc"
 ```
 
-hevc and av1 save Matroska; h264 saves MP4, ready for fast web playback. hevc and h264 use hardware encoding; av1 uses hardware encoding when ready, else software.
+hevc and av1 save Matroska; h264 saves MP4, which plays in common players and browsers. An MP4 recording that was cut short still plays up to about that point. hevc and h264 use hardware encoding; av1 uses hardware encoding when ready, else software.
 
 `vaapi-device` names the render device for hardware encoding. Default: Skuggsja finds one on its own.
 
