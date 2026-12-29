@@ -74,10 +74,8 @@ use zbus::Connection;
 
 // Brings `CaptureBackend`'s trait methods (`.focused_window()`,
 // `.capture_window()`) into scope for the `ScreencopyBackend` values built
-// inline in `CaptureService::interactive_region` — Stage 8's window-picking
-// path. `capture_and_save` above only ever calls the free function
-// `capture::take_screenshot(&backend, ..)`, so this import wasn't needed
-// until this stage added a direct trait-method call site.
+// inline in `CaptureService`, for the calls that are not one of `capture`'s
+// free functions.
 use crate::capture::CaptureBackend;
 
 /// The well-known bus name this daemon claims and the object path it lives
@@ -125,9 +123,29 @@ struct CaptureService {
     /// flushing at the end) all happen with the lock *released* while the
     /// state machine sits in `Starting`/`Stopping` — which is exactly what
     /// those two phases are for. A `tokio::sync::Mutex` would also work and
-    /// would additionally need `tokio`'s `sync` feature, which this crate
-    /// deliberately does not enable (see `Cargo.toml`'s tokio essay).
+    /// would let a guard live across an `.await`, which is what must not
+    /// happen here.
     recorder: SharedRecorder,
+    /// Where the shots wait for each other. Shared with `main.rs`, which
+    /// closes it when the daemon quits.
+    line: crate::shutter::Line,
+    /// Locked while a selection is open, for a shot or for a recording. Taken
+    /// before the screen is copied, so that a request that must be refused
+    /// costs no picture. `main.rs` refuses a second overlay too, but it hears
+    /// of the request only with the picture in it.
+    selection: tokio::sync::Mutex<()>,
+}
+
+/// What a second region request hears while a selection is open.
+const SELECTION_OPEN: &str = "a region selection is already in progress";
+
+/// What a shot brings to the line.
+enum Picture {
+    /// Nothing yet: it is taken when the turn comes.
+    Of(crate::capture::ShotTarget),
+    /// The part of the frozen screen that the user selected. It has to exist
+    /// before the turn, because the screen has changed since.
+    Selected(crate::capture::Frame),
 }
 
 /// The handle parked in [`crate::modules::recorder::RecorderState`] while a
@@ -284,8 +302,9 @@ pub enum DaemonEvent {
     /// `started` is when the wait began. The pill counts from it, not from
     /// when the event arrives, so the pill and the wait end together.
     CountdownStarted { seconds: u32, started: Instant },
-    /// A picture is about to be taken: remove the countdown and the toasts,
-    /// and keep them off until the matching [`Self::ScreenReleased`].
+    /// A picture is about to be taken: remove the countdown, the toasts and a
+    /// flash that is still fading, and keep them off until the matching
+    /// [`Self::ScreenReleased`].
     /// Screencopy includes layer-shell surfaces, so anything left mapped is
     /// in the picture. Sent only by `shutter::take`.
     ///
@@ -376,62 +395,6 @@ pub enum RegionOutcome {
 // convenience worth keeping "just in case". If a future method is added as
 // a stub again, recreating a one-line version of this is cheap; keeping an
 // unused one around is not.
-
-/// The daemon's half of the `shot` pipeline for every shot that needs no
-/// overlay — the same library calls `main.rs`'s `--no-daemon` branch makes,
-/// in the same order, differing in how the delay is waited out
-/// (`shutter::take`) and in who ends up owning the clipboard selection.
-///
-/// Returns the [`Frame`](crate::capture::Frame) alongside the
-/// [`SavedCapture`](crate::storage::SavedCapture) as of Stage 6 (Stage 5
-/// discarded it once `save_capture` returned) — [`CaptureService::screenshot`]
-/// needs it, still in memory, to build the toast's thumbnail without a
-/// second file read + decode.
-///
-/// Three separate trips to the blocking pool, so that the wait between the
-/// first two holds no thread, and so that the toasts are back on the screen
-/// as soon as the picture is taken instead of after it is encoded.
-async fn capture_and_save(
-    events: &iced::futures::channel::mpsc::Sender<DaemonEvent>,
-    options: crate::cli::CaptureOptions,
-) -> Result<(crate::storage::SavedCapture, crate::capture::Frame), String> {
-    let options = Arc::new(options);
-
-    let asked = Arc::clone(&options);
-    let target = run_blocking(move || {
-        let backend = crate::capture::screencopy::ScreencopyBackend::new();
-        crate::capture::resolve_target(&backend, &asked).map_err(|err| err.to_string())
-    })
-    .await?;
-
-    let asked = Arc::clone(&options);
-    let frame = crate::shutter::take(
-        events,
-        options.delay,
-        crate::capture::screencopy::wait_for_layers,
-        move || {
-            let backend = crate::capture::screencopy::ScreencopyBackend::new();
-            crate::capture::capture_target(&backend, target, &asked).map_err(|err| err.to_string())
-        },
-    )
-    .await?;
-
-    run_blocking(move || {
-        let saved = crate::storage::save_capture(
-            &frame,
-            &options,
-            options.kind,
-            // The daemon outlives the copy, so it can serve the selection
-            // itself rather than spawning a helper — see `storage`'s module
-            // doc comment on why a Wayland "copy" needs somebody to stay
-            // alive.
-            crate::storage::ClipboardOwner::ThisProcess,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok((saved, frame))
-    })
-    .await
-}
 
 /// Runs a blocking closure without stalling the daemon's executor.
 ///
@@ -593,6 +556,119 @@ fn recording_result(
 /// anything inside the `#[zbus::interface]` block below would be exported on
 /// the bus, and this is an internal helper, not a method.
 impl CaptureService {
+    fn new(
+        events: iced::futures::channel::mpsc::Sender<DaemonEvent>,
+        recorder: SharedRecorder,
+        line: crate::shutter::Line,
+    ) -> Self {
+        Self {
+            events,
+            recorder,
+            line,
+            selection: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Everything a shot does before it joins the line: settle what it is a
+    /// picture of, wait out the delay, let the user select.
+    async fn prepare(&self, options: &Arc<crate::cli::CaptureOptions>) -> Result<Picture, String> {
+        // A `region` shot with no `geometry` is the one kind that cannot be
+        // answered without asking the user.
+        if options.kind == crate::cli::ShotKind::Region && options.geometry.is_none() {
+            return self.interactive_region(options).await;
+        }
+        let asked = Arc::clone(options);
+        let target = run_blocking(move || {
+            let backend = crate::capture::screencopy::ScreencopyBackend::new();
+            crate::capture::resolve_target(&backend, &asked).map_err(|err| err.to_string())
+        })
+        .await?;
+        crate::shutter::wait(&self.events, options.delay).await;
+        Ok(Picture::Of(target))
+    }
+
+    /// One shot's turn in the line: capture, encode and save, and tell the
+    /// desktop. Returns the path. The picture is freed before this returns, so
+    /// the next shot does not add to it.
+    async fn shoot(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        kind: &str,
+        options: Arc<crate::cli::CaptureOptions>,
+        picture: Picture,
+    ) -> Result<String, String> {
+        use crate::capture::ShotTarget;
+
+        // Not `options.kind` when the user pressed the overlay's Window
+        // button: niri put a window shot on the clipboard, and
+        // `storage::save_capture` has to know.
+        let shot_kind = match picture {
+            Picture::Of(ShotTarget::Window(_)) => crate::cli::ShotKind::Window,
+            _ => options.kind,
+        };
+        let frame = match picture {
+            Picture::Selected(frame) => frame,
+            Picture::Of(target) => {
+                let asked = Arc::clone(&options);
+                crate::shutter::take(
+                    &self.events,
+                    crate::capture::screencopy::wait_for_layers,
+                    move || {
+                        let backend = crate::capture::screencopy::ScreencopyBackend::new();
+                        crate::capture::capture_target(&backend, target, &asked)
+                            .map_err(|err| err.to_string())
+                    },
+                )
+                .await?
+            }
+        };
+
+        // A second trip to the blocking pool, so that the toasts are back on
+        // the screen as soon as the picture is taken instead of after it is
+        // encoded.
+        let (path, thumbnail) = run_blocking(move || {
+            let saved = crate::storage::save_capture(
+                &frame,
+                &options,
+                shot_kind,
+                // The daemon outlives the copy, so it can serve the selection
+                // itself rather than spawning a helper — see `storage`'s
+                // module doc comment on why a Wayland "copy" needs somebody to
+                // stay alive.
+                crate::storage::ClipboardOwner::ThisProcess,
+            )
+            .map_err(|err| err.to_string())?;
+            // 128 px is generous headroom over the toast's 36 px icon tile
+            // (`theme.sizes.icon_tile`) — enough that a HiDPI render still
+            // looks sharp, small enough that the GPU upload stays cheap.
+            let thumbnail = crate::modules::toast::thumbnail_handle(&frame, 128);
+            Ok((saved.path.to_string_lossy().into_owned(), thumbnail))
+        })
+        .await?;
+
+        // Still in the turn, so that the notifications come in the order of
+        // the shots, and so that the next shot's `ClearScreen` is behind the
+        // flash this event starts.
+        if let Err(err) = Self::capture_taken(emitter, &path, kind).await {
+            eprintln!("skuggsja: daemon: could not emit CaptureTaken: {err}");
+        }
+        if self
+            .events
+            .clone()
+            .try_send(DaemonEvent::CaptureTaken {
+                path: path.clone(),
+                thumbnail,
+            })
+            .is_err()
+        {
+            eprintln!(
+                "skuggsja: daemon: could not notify the flash/toast surfaces (channel \
+                 full or the daemon's event loop is gone) — {path} is still saved"
+            );
+        }
+        Ok(path)
+    }
+
     /// `Screenshot("region", …)` with no `geometry`: the full round trip
     /// through Stage 7's selection overlay.
     ///
@@ -612,8 +688,8 @@ impl CaptureService {
     ///    timeout applies (`zbus::Connection`'s `method_timeout` defaults to
     ///    `None`, so `shot --region` blocks until the user acts — exactly
     ///    like `slurp`).
-    /// 4. **Crop and save.** Out of the frame from step 1, never a fresh
-    ///    capture, through the same `save_capture` every other shot uses.
+    /// 4. **Crop.** Out of the frame from step 1, never a fresh capture. The
+    ///    result joins the line ([`Self::shoot`]) like every other shot.
     ///
     /// **`try_send`, not `.send().await`,** at step 2 — same rule as
     /// [`Self::screenshot`]'s `CaptureTaken` bridge: a D-Bus method must
@@ -622,8 +698,8 @@ impl CaptureService {
     /// keybind.
     async fn interactive_region(
         &self,
-        options: crate::cli::CaptureOptions,
-    ) -> Result<(crate::storage::SavedCapture, crate::capture::Frame), String> {
+        options: &Arc<crate::cli::CaptureOptions>,
+    ) -> Result<Picture, String> {
         use iced::futures::StreamExt;
 
         // 1. Freeze. `--delay` is honoured here, before the overlay maps, so
@@ -632,10 +708,16 @@ impl CaptureService {
         //    the toasts out of the frozen frame, and has sent
         //    `ScreenReleased` by the time it returns, so the toasts come
         //    back before the overlay below maps and stay underneath it.
-        let freeze_options = options.clone();
+        crate::shutter::wait(&self.events, options.delay).await;
+        // Only now: a request that is still counting down has no selection
+        // open, and must not refuse another one.
+        let selection = self
+            .selection
+            .try_lock()
+            .map_err(|_| SELECTION_OPEN.to_string())?;
+        let freeze_options = Arc::clone(options);
         let (frame, output) = crate::shutter::take(
             &self.events,
-            options.delay,
             crate::capture::screencopy::wait_for_layers,
             move || {
                 let backend = crate::capture::screencopy::ScreencopyBackend::new();
@@ -682,44 +764,24 @@ impl CaptureService {
         //    as a cancel: nothing was selected, and nothing should be saved.
         let outcome = replies.next().await.unwrap_or(RegionOutcome::Cancelled);
 
-        // 4. Crop-and-save, or capture-and-save — two different tails,
-        //    because `SelectedWindow` (Stage 8) is not a variant on cropping
-        //    the frozen frame, it is an entirely different capture
-        //    mechanism (`CaptureBackend::capture_window`, CAPTURE-RESEARCH
-        //    D3). The frozen frame this method spent step 1 producing is
-        //    simply discarded on that branch.
+        drop(selection);
+
+        // 4. Crop, or — for the toolbar's Window button (Stage 8) — nothing:
+        //    that is an entirely different capture mechanism
+        //    (`CaptureBackend::capture_window`, CAPTURE-RESEARCH D3), and the
+        //    frozen frame is simply discarded. Cropping here rather than in
+        //    the turn leaves only the selected part to wait in the line.
         match outcome {
             RegionOutcome::Selected(region) => {
                 run_blocking(move || {
-                    let cropped = crate::capture::crop_frozen_frame(&frame, &output, region)
-                        .map_err(|err| err.to_string())?;
-                    let saved = crate::storage::save_capture(
-                        &cropped,
-                        &options,
-                        options.kind,
-                        crate::storage::ClipboardOwner::ThisProcess,
-                    )
-                    .map_err(|err| err.to_string())?;
-                    Ok((saved, cropped))
+                    crate::capture::crop_frozen_frame(&frame, &output, region)
+                        .map(Picture::Selected)
+                        .map_err(|err| err.to_string())
                 })
                 .await
             }
             RegionOutcome::SelectedWindow(window) => {
-                run_blocking(move || {
-                    let backend = crate::capture::screencopy::ScreencopyBackend::new();
-                    let frame = backend
-                        .capture_window(window, options.cursor)
-                        .map_err(|err| err.to_string())?;
-                    let saved = crate::storage::save_capture(
-                        &frame,
-                        &options,
-                        crate::cli::ShotKind::Window,
-                        crate::storage::ClipboardOwner::ThisProcess,
-                    )
-                    .map_err(|err| err.to_string())?;
-                    Ok((saved, frame))
-                })
-                .await
+                Ok(Picture::Of(crate::capture::ShotTarget::Window(window)))
             }
             RegionOutcome::Cancelled => Err("the region selection was cancelled".to_string()),
             RegionOutcome::Unavailable(note) => Err(note.to_string()),
@@ -738,7 +800,7 @@ impl CaptureService {
     ///   own size), so there is nothing to crop out of it.
     /// - `Region` with `options.geometry` set → the monitor that rectangle
     ///   overlaps most (`capture::output_for_region`, the same rule
-    ///   `take_screenshot`'s own `Region` arm uses), cropped to it.
+    ///   `capture::capture_target`'s own region arm uses), cropped to it.
     /// - `Region` with no geometry → **interactive**: reuse the same overlay
     ///   `Screenshot`'s `interactive_region` maps
     ///   ([`Self::begin_interactive_region`]), and branch on what comes back
@@ -872,6 +934,10 @@ impl CaptureService {
     ) -> Result<(crate::capture::OutputInfo, RegionOutcome), String> {
         use iced::futures::StreamExt;
 
+        let _selection = self
+            .selection
+            .try_lock()
+            .map_err(|_| SELECTION_OPEN.to_string())?;
         let (frame, output) = run_blocking(move || {
             let backend = crate::capture::screencopy::ScreencopyBackend::new();
             let output = backend.focused_output().map_err(|err| err.to_string())?;
@@ -1366,9 +1432,11 @@ impl CaptureService {
     /// explicit `geometry`, **as of Stage 7** for an interactive `region`
     /// too (no `geometry` — see [`Self::interactive_region`]), and **as of
     /// Stage 8** for `window` — with or without `window-id` (`capture::
-    /// take_screenshot`'s own dispatch) and via the region overlay's
-    /// Window button (also [`Self::interactive_region`], which is why that
-    /// one method now branches on two capture mechanisms rather than one).
+    /// resolve_target`) and via the region overlay's Window button.
+    ///
+    /// Shots are taken one at a time, in the order in which they are ready
+    /// (`shutter::Line`). A call waits for its turn and is never refused
+    /// because others are waiting.
     ///
     /// # Two teaching notes on the body
     ///
@@ -1413,54 +1481,19 @@ impl CaptureService {
         let options = crate::cli::CaptureOptions::from_dbus_options(&kind, &options)
             .map_err(|err| zbus::fdo::Error::InvalidArgs(err.to_string()))?;
 
-        // **Stage 7.** A `region` shot with no explicit `geometry` is the
-        // one kind that cannot be answered without asking the user, so it
-        // takes the long way round: freeze the output, map the overlay, wait
-        // for a rectangle, *then* crop and save. Everything else — a
-        // fullscreen shot, or a region with `--geometry` — is still the
-        // straight line Stage 5 shipped. Both branches wait out the delay
-        // and clear the screen through `shutter::take`, and both end in the
-        // same `(SavedCapture, Frame)`, so the signal/thumbnail/reply tail
-        // below is shared rather than duplicated.
-        let interactive_region =
-            options.kind == crate::cli::ShotKind::Region && options.geometry.is_none();
-
-        let outcome = if interactive_region {
-            self.interactive_region(options).await
-        } else {
-            capture_and_save(&self.events, options).await
+        let options = Arc::new(options);
+        let outcome = match self.prepare(&options).await {
+            Ok(picture) => {
+                self.line
+                    .run(self.shoot(&emitter, &kind, options, picture))
+                    .await
+            }
+            Err(why) => Err(why),
         };
-
-        let (saved, frame) = outcome.map_err(|err| {
+        outcome.map_err(|err| {
             eprintln!("skuggsja: daemon: Screenshot failed: {err}");
             zbus::fdo::Error::Failed(err)
-        })?;
-
-        let path = saved.path.to_string_lossy().into_owned();
-        if let Err(err) = Self::capture_taken(&emitter, &path, &kind).await {
-            eprintln!("skuggsja: daemon: could not emit CaptureTaken: {err}");
-        }
-
-        // 128 px is generous headroom over the toast's 36 px icon tile
-        // (`theme.sizes.icon_tile`) — enough that a HiDPI render still
-        // looks sharp, small enough that the GPU upload stays cheap.
-        let thumbnail = crate::modules::toast::thumbnail_handle(&frame, 128);
-        if self
-            .events
-            .clone()
-            .try_send(DaemonEvent::CaptureTaken {
-                path: path.clone(),
-                thumbnail,
-            })
-            .is_err()
-        {
-            eprintln!(
-                "skuggsja: daemon: could not notify the flash/toast surfaces (channel \
-                 full or the daemon's event loop is gone) — {path} is still saved"
-            );
-        }
-
-        Ok(path)
+        })
     }
 
     /// `StartRecording(kind s, options a{sv})` — **real as of Stage 11**, for
@@ -1635,7 +1668,7 @@ impl CaptureService {
     /// `modules::picker::pick_color`'s doc comment for why that's safe here
     /// too. On success this also copies the hex string to the clipboard
     /// (`storage::copy_text_to_clipboard`, `ClipboardOwner::ThisProcess` —
-    /// the daemon outlives the copy, same reasoning `capture_and_save`
+    /// the daemon outlives the copy, same reasoning [`Self::shoot`]
     /// already uses for a screenshot's own clipboard write) and offers a
     /// swatch toast via `Self::events` — both **best-effort**: a clipboard
     /// or channel failure is logged and does not fail the call, since the
@@ -1848,6 +1881,7 @@ pub async fn serve(
     connection: &Connection,
     events: iced::futures::channel::mpsc::Sender<DaemonEvent>,
     theme: crate::modules::SharedTheme,
+    line: crate::shutter::Line,
 ) -> zbus::Result<ServeOutcome> {
     // **Stage 12**: built here, before `CaptureService` takes ownership of
     // its own clone, so `modules::tray` can share the exact same recorder
@@ -1859,10 +1893,7 @@ pub async fn serve(
         .object_server()
         .at(
             OBJECT_PATH,
-            CaptureService {
-                events: events.clone(),
-                recorder: recorder.clone(),
-            },
+            CaptureService::new(events.clone(), recorder.clone(), line),
         )
         .await?;
 
@@ -2287,16 +2318,13 @@ mod tests {
                     waiter: None,
                 });
             }
-            CaptureService {
-                events: event_tx,
-                recorder: recorder.clone(),
-            }
-            .spawn_recording_tasks(
-                tokio::runtime::Handle::current(),
-                connection,
-                started,
-                Arc::clone(&stop),
-            );
+            CaptureService::new(event_tx, recorder.clone(), crate::shutter::Line::default())
+                .spawn_recording_tasks(
+                    tokio::runtime::Handle::current(),
+                    connection,
+                    started,
+                    Arc::clone(&stop),
+                );
             Some(Self {
                 compositor,
                 control,
@@ -2394,6 +2422,27 @@ mod tests {
             DaemonEvent::RecordingFinished { .. } => panic!("the failure was shown as a success"),
             _ => panic!("expected the failure notice"),
         }
+    }
+
+    /// No event at all: neither a cleared screen nor an overlay was asked for,
+    /// so nothing was copied.
+    #[tokio::test]
+    async fn a_second_selection_is_refused_before_the_screen_is_copied() {
+        let (event_tx, mut events) = iced::futures::channel::mpsc::channel(4);
+        let service = CaptureService::new(
+            event_tx,
+            SharedRecorder::default(),
+            crate::shutter::Line::default(),
+        );
+        let _open = service.selection.try_lock().unwrap();
+        let options =
+            crate::cli::CaptureOptions::from_dbus_options("region", &HashMap::new()).unwrap();
+
+        let shot = service.prepare(&Arc::new(options)).await;
+        assert_eq!(shot.err().as_deref(), Some(SELECTION_OPEN));
+        let recording = service.begin_interactive_region(false).await;
+        assert_eq!(recording.err().as_deref(), Some(SELECTION_OPEN));
+        assert!(events.try_recv().is_err());
     }
 
     /// The user's own stop stays a normal finish, whatever else was going on.

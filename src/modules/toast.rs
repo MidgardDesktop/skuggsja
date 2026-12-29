@@ -1,7 +1,8 @@
 //! The toast stack: the §6 notification card, verbatim, animating §5's
 //! exact timing (PLAN.md Stage 6, task 2) — 440 px ink card, 26 px radius,
 //! a thumbnail in the 36 px icon tile, a 3 px terracotta life rule counting
-//! the card down, stack of at most 3 (the fourth replaces the oldest),
+//! the card down, stack of at most 3 (the fourth replaces the oldest, and
+//! a screenshot always replaces the screenshot before it),
 //! hover pauses. Click spawns detached `skuggsja window edit <path>`
 //! (Stage 9's window process is still a stub — it prints and exits 0 — so
 //! this call site only has to *ask*, not depend on what answers).
@@ -249,10 +250,13 @@ impl ToastStack {
         self.toasts.len()
     }
 
-    /// Push a freshly saved capture onto the stack. If the stack is already
-    /// at `BEHAVIOUR.toast_max_stack`, the oldest card is dropped first — §6's
-    /// "stack at most three; the fourth replaces the oldest".
+    /// Show a freshly saved capture, in place of the one before it: only the
+    /// newest screenshot has a card. Every shot is saved before its card
+    /// appears, so replacing one loses nothing. Other cards stay, up to
+    /// `BEHAVIOUR.toast_max_stack` in all.
     pub fn push(&mut self, path: PathBuf, thumbnail: image::Handle, now: Instant) {
+        self.toasts
+            .retain(|toast| !matches!(toast.kind, ToastKind::Capture { .. }));
         self.push_kind(ToastKind::Capture { path, thumbnail }, now);
     }
 
@@ -799,27 +803,53 @@ mod tests {
     fn pushing_a_fourth_toast_drops_the_oldest() {
         let now = Instant::now();
         let mut stack = ToastStack::default();
-        let thumb = thumbnail_handle(&synthetic_frame(4, 4), 36);
 
         for n in 0..4 {
-            stack.push(
-                PathBuf::from(format!("/tmp/shot-{n}.webp")),
-                thumb.clone(),
-                now,
-            );
+            stack.push_notice(format!("notice {n}"), "body", now);
         }
 
         assert_eq!(stack.len(), 3, "capped at motion.toast_max_stack");
-        let paths = stack_paths(&stack);
         assert_eq!(
-            paths,
-            vec![
-                PathBuf::from("/tmp/shot-1.webp"),
-                PathBuf::from("/tmp/shot-2.webp"),
-                PathBuf::from("/tmp/shot-3.webp"),
-            ],
-            "the oldest (shot-0) was dropped; the newest three survive, oldest-first"
+            titles(&stack),
+            ["notice 1", "notice 2", "notice 3"],
+            "the oldest (notice 0) was dropped; the newest three survive, oldest-first"
         );
+    }
+
+    fn titles(stack: &ToastStack) -> Vec<&str> {
+        stack
+            .toasts
+            .iter()
+            .filter_map(|toast| match &toast.kind {
+                ToastKind::Notice { title, .. } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_screenshot_replaces_the_one_before_and_nothing_else() {
+        let theme = theme();
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        let thumb = thumbnail_handle(&synthetic_frame(4, 4), 36);
+
+        // The notice is the oldest, so it would go if the stack were full.
+        stack.push_notice("Recording without audio", "body", now);
+        stack.push(PathBuf::from("/tmp/shot-0.webp"), thumb.clone(), now);
+        stack.push_recording(PathBuf::from("/tmp/video.mkv"), now);
+        let later = now + Duration::from_secs(5);
+        stack.push(PathBuf::from("/tmp/shot-1.webp"), thumb, later);
+
+        assert_eq!(stack.len(), 3, "both other cards are still there");
+        assert_eq!(titles(&stack), ["Recording without audio"]);
+        assert_eq!(stack_paths(&stack), [PathBuf::from("/tmp/shot-1.webp")]);
+
+        // Its time starts again, whatever was left of the first one's.
+        let total = Duration::from_millis(midgard::motion::toast_total(&theme).into());
+        stack.update(Message::Tick, now + total, &theme);
+        assert_eq!(stack_paths(&stack), [PathBuf::from("/tmp/shot-1.webp")]);
+        assert_eq!(stack.len(), 1);
     }
 
     /// **Stage 11.** A notice shares the card, the stack rule and the timing,

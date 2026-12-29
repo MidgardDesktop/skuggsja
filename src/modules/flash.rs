@@ -17,6 +17,9 @@
 //!
 //! # The surface is permanently mapped, not spawned per capture
 //!
+//! (With one exception: a shot that comes while a flash may still show gets a
+//! fresh surface in its place, see `main.rs`'s `Daemon::end_flash`.)
+//!
 //! Unlike the toast, the flash's layer-shell surface is spawned exactly
 //! once, at daemon boot (`main.rs::Daemon::boot`), and never torn down —
 //! `main.rs::flash_surface_settings` explains the live nested-niri finding

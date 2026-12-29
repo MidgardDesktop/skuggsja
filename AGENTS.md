@@ -664,7 +664,9 @@ meanwhile (zbus dispatches each call on its own task). A cancel is a D-Bus
 error (`the region selection was cancelled`), so `shot --region` exits **1**
 with nothing saved. A second `shot --region` while one is up is refused
 immediately (`a region selection is already in progress`) rather than
-stacking a second exclusive-keyboard surface.
+stacking a second exclusive-keyboard surface. Any shot can also wait for the
+ones before it: the daemon takes, encodes and saves one at a time
+(`shutter::Line`).
 
 **`StopRecording` blocks too, for the same reason and with the same
 safety** (Stage 11): it does not return until ffmpeg has flushed and the cast
@@ -773,11 +775,26 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   **original `Frame`**, which never left the D-Bus task. There is no second
   screencopy anywhere in that chain, and there must never be: the overlay is
   mapped by then, and screencopy composites layer-shell surfaces.
-- **A shot clears the screen first** (`src/shutter.rs`). Screencopy includes
-  the daemon's own layer-shell surfaces, so every daemon screenshot goes
-  through `shutter::take`: show the countdown → `tokio::time::sleep` for the
-  delay → `DaemonEvent::ClearScreen` → capture on the blocking pool →
-  `DaemonEvent::ScreenReleased`. Four rules:
+- **Shots are taken one at a time, and each clears the screen first**
+  (`src/shutter.rs`). Every daemon screenshot goes the same way:
+  `shutter::wait` (countdown and `tokio::time::sleep` for the delay) → a turn
+  in `shutter::Line` → `shutter::take` (`DaemonEvent::ClearScreen` → capture on
+  the blocking pool → `DaemonEvent::ScreenReleased`) → save → notify. An
+  interactive region waits, takes its frozen picture and lets the user select
+  before it joins the line. The rules:
+  - **Nothing in the line holds a picture**, except a confirmed region, which
+    holds only the selected part. `CaptureService::shoot` is the whole turn: it
+    captures, saves, drops the picture, and sends the notification before the
+    next shot goes. There is no limit on the number of waiting calls, and none
+    is refused because others wait.
+  - **A stuck call loses its turn, not its result.** After
+    `shutter::TURN_LIMIT` (30 s) the next shot goes, and after `CAPTURE_LIMIT`
+    (15 s) the notifications may show again. The stuck shot's caller still gets
+    its path if the call ever ends.
+  - **One selection at a time, checked before the screen is copied**
+    (`CaptureService::selection`), for shots and recordings alike.
+  - Quitting closes the line (`Line::close`): shots that still wait fail with
+    "the daemon is shutting down".
   - **Never wait for a delay inside `spawn_blocking`.** The pool has 512
     threads, and as many waiting shots stop every other capture. The one
     `thread::sleep` for a delay is in `capture::take_screenshot`, which only
@@ -791,13 +808,20 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     anyway.
   - **While `Daemon::captures` is not zero no toast or countdown maps**,
     whatever else happens. A new surface that must stay out of pictures checks
-    it in its `sync_*` method. The flash is not covered: it stays mapped, so a
-    shot within ~150 ms of the one before can still catch its fade.
+    it in its `sync_*` method. No flash starts either.
+  - **The flash of the shot before is removed, not waited for**
+    (`Daemon::end_flash`): nothing reports that a last, transparent frame is
+    shown. For a flash of the last ~1.15 s a new surface is mapped and the old
+    one destroyed, in that order. **Never leave the daemon without a surface**:
+    `iced_layershell` drops its renderer with the last one, and making it again
+    for every shot of a burst made shots time out with the toast still on the
+    screen (seen live in nested niri).
   - Any namespace a new layer-shell surface gets must start with
     `saola-capture`, or `wait_for_layers` does not count it.
 - **Four surface lifecycles now exist, and a new surface picks one
   deliberately** (`main.rs`'s `SurfaceRole`): *permanent* (the flash —
-  spawned at boot, never unmapped, toggles opacity; the only shape that
+  spawned at boot, toggles opacity, replaced only for a picture taken right
+  after another one; the only shape that
   survives a ~140 ms visible lifetime, see the latency gotcha below),
   *respawn-to-resize* (the toast — unmap and respawn whenever its content
   changes its height, so its input region always matches what is drawn),
@@ -1091,15 +1115,23 @@ PLAN.md's Architecture section is binding; read it first. Summary:
 - **Zero hardcoded colors or sizes.** Every value comes from the theme (`theme.ground(chrome)`, `theme.geometry`, `theme.typography`, `theme.sizes`, `theme.motion`) or from `midgard::theme::BEHAVIOUR`, and every widget style from `midgard::style`. If a style is missing, add it to `libmidgard` (and note the tag bump). Never restyle locally.
 - The theme is the one chosen in `theme.toml` (Index by default, Classic by choice), in light or dark mode, and it changes while the app runs. Never assume a color or a shape: take it from the theme and the ground of the surface (`Chrome::Shell` for layer-shell surfaces, `Chrome::Window` for the app window), add no color of the app's own, and test a drawing change against `modules::every_theme()`. Severity is carried by wording, not color.
 - The design system's spec is [MIDGARD-STYLE-GUIDE.md](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md) at the pinned tag; move the link with every pin bump. If the implementation disagrees with it, the implementation is wrong. The capture surfaces are specified there:
-  - Overlay: `scrims.capture` outside the selection, `radii.selection`
-    (6 px) on the selection rect, dashed terracotta edge, round terracotta
-    handles, tabular-numeral size readout, floating toolbar (§2/§4/§7).
-  - Toast: the §6 notification card (440 px ink, 26 px radius, 36 px icon
-    tile, 3 px life rule) with §5 timing (350 ms in, 5 s rest, 1 s fade,
-    stack of 3, hover pauses).
-  - Record/stop/play are among the only **solid** icons; everything else is
-    Lucide at stroke 2.75. Size/duration readouts use tabular numerals.
-  - Run every new surface through §11's checklist.
+  - Overlay (§7, sizes in §5): `scrim.capture` outside the selection, a
+    dashed edge in `interaction.active` with round handles,
+    `geometry.radius.selection` on the selection rect, a size readout, and a
+    floating toolbar.
+  - Toast: the notification card of §8 (`surface.raised`,
+    `geometry.radius.card`, the `overlay` elevation, an icon tile, and a life
+    rule in `interaction.active`) with the behaviour of §6 (`motion.toast_in`,
+    a rest of `BEHAVIOUR.toast_idle`, `motion.toast_out`, at most
+    `BEHAVIOUR.toast_max_stack` cards, hover pauses). **Only the newest
+    screenshot notification is shown**: a new one replaces the one before it.
+    The maintainer approved this difference from the style guide's stack of
+    three on 2026-12-28. Other notifications (a recording, a warning, a picked
+    color) stay as they are and stack.
+  - Icons (§8) are Lucide at the theme's `geometry.stroke.icon`. Only play,
+    next, record and stop are filled. Size and duration readouts use tabular
+    numerals (§4).
+  - Run every new surface through the checklist in §11.
 - `src/icons.rs` copies saola-panel's pattern (stroke baked into assets,
   `include_bytes!`, svg tint via theme roles). Migrating icons to a shared
   saola-icons crate is **recorded debt**, not this repo's job.
@@ -1618,6 +1650,10 @@ PLAN.md's Architecture section is binding; read it first. Summary:
   so a forgotten prefix is a hard error, not a silent fallback to whatever
   display happened to be ambient. Whoever runs live input-injection tests
   next should build that guard into the tool before using it, not after.
+  **Start the nested niri with `vblank_mode=0`** (on that process only): while
+  the real session does not show its window, it otherwise blocks for seconds in
+  each buffer swap, and every surface the daemon opens or closes waits for it.
+  Timings and pictures measured without it say nothing.
   **Stage 10 found the rule's first genuine limit**: a nested niri started
   without `--session` serves **no D-Bus interfaces at all** on the private
   bus — `busctl --user list` against it shows neither

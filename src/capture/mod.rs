@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     /// As of Stage 7 this path is `--no-daemon`-only: the daemon intercepts
-    /// an interactive `--region` before [`take_screenshot`] and maps the
+    /// an interactive `--region` before [`resolve_target`] and maps the
     /// overlay. The error must therefore name the *two real ways out*, not a
     /// future stage — there is no later stage that gives a surfaceless
     /// process an overlay.
