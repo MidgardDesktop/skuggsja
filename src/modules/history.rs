@@ -183,6 +183,15 @@ fn open_action(item: &HistoryItem) -> OpenAction {
 // Loading
 // ---------------------------------------------------------------------
 
+/// What one load of the library found.
+#[derive(Debug)]
+pub struct Library {
+    pub items: Vec<HistoryItem>,
+    /// Why the screenshot index could not be read, as the sentence the
+    /// library shows. `None` when it was read, or does not exist yet.
+    pub index_error: Option<String>,
+}
+
 /// Scans `dir` for recordings — filenames starting with
 /// [`storage::RECORDING_PREFIX`] and ending in one of
 /// [`storage::VIDEO_EXTENSIONS`]. A directory that doesn't exist yet (no
@@ -253,19 +262,37 @@ fn merge_items(entries: Vec<HistoryEntry>, recordings: Vec<RecordingFile>) -> Ve
 /// `config.save_dir`, both at this one edge — [`merge_items`]/
 /// [`scan_recordings`] underneath take plain arguments and are what the unit
 /// tests exercise directly.
-pub fn load_library(config: &CaptureConfig) -> Vec<HistoryItem> {
-    let entries: Vec<HistoryEntry> = storage::history_path()
-        .map(|path| storage::read_history_entries(&path))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| entry.path.exists())
-        .collect();
+pub fn load_library(config: &CaptureConfig) -> Library {
+    load_library_from(
+        storage::history_path().as_deref(),
+        storage::resolve_save_dir(config.save_dir.as_deref())
+            .ok()
+            .as_deref(),
+    )
+}
 
-    let recordings = storage::resolve_save_dir(config.save_dir.as_deref())
-        .map(|dir| scan_recordings(&dir))
-        .unwrap_or_default();
+/// The testable core of [`load_library`]: the index file and the save
+/// directory, either of which may not exist on this machine.
+fn load_library_from(index: Option<&Path>, save_dir: Option<&Path>) -> Library {
+    let mut index_error = None;
+    let mut entries = Vec::new();
+    if let Some(path) = index {
+        match storage::read_history_entries(path) {
+            Ok(read) => entries = read,
+            Err(err) => {
+                index_error = Some(format!(
+                    "Couldn't read the screenshot history: {err} ({})",
+                    path.display()
+                ));
+            }
+        }
+    }
+    entries.retain(|entry| entry.path.exists());
 
-    merge_items(entries, recordings)
+    Library {
+        items: merge_items(entries, save_dir.map(scan_recordings).unwrap_or_default()),
+        index_error,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -281,6 +308,15 @@ pub fn load_library(config: &CaptureConfig) -> Vec<HistoryItem> {
 /// (see `Cargo.toml`'s own survey: only the *lossy encoder* was the gap that
 /// pulled in the `webp` crate), so this needs no new dependency.
 fn copy_screenshot(entry: &HistoryEntry, owner: ClipboardOwner) -> Result<(), StorageError> {
+    let png = clipboard_png(entry)?;
+    storage::copy_to_clipboard(&png, owner).map_err(|source| StorageError::Write {
+        path: entry.path.clone(),
+        source,
+    })
+}
+
+/// The PNG bytes a copy of `entry` puts on the clipboard.
+fn clipboard_png(entry: &HistoryEntry) -> Result<Vec<u8>, StorageError> {
     let read = |path: &Path| {
         fs::read(path).map_err(|source| StorageError::Write {
             path: path.to_path_buf(),
@@ -288,6 +324,9 @@ fn copy_screenshot(entry: &HistoryEntry, owner: ClipboardOwner) -> Result<(), St
         })
     };
     let bytes = read(&entry.path)?;
+    if bytes.is_empty() {
+        return Err(StorageError::Empty(entry.path.clone()));
+    }
 
     let png = if entry.format == "png" {
         bytes
@@ -305,10 +344,7 @@ fn copy_screenshot(entry: &HistoryEntry, owner: ClipboardOwner) -> Result<(), St
         storage::encode_frame(&frame, crate::config::ImageFormat::Png, 100)?
     };
 
-    storage::copy_to_clipboard(&png, owner).map_err(|source| StorageError::Write {
-        path: entry.path.clone(),
-        source,
-    })
+    Ok(png)
 }
 
 /// Removes an item's file(s) from disk. A screenshot's PNG sidecar (when
@@ -364,6 +400,9 @@ struct Row {
 pub struct HistoryModel {
     config: CaptureConfig,
     rows: Vec<Row>,
+    /// See [`Library::index_error`]. Kept apart from `feedback`, which the
+    /// next action replaces.
+    index_error: Option<String>,
     /// The one row currently asking "delete this? This can't be undone." —
     /// at most one at a time; pressing Delete on a different row silently
     /// replaces whichever confirmation was pending, rather than stacking
@@ -423,8 +462,9 @@ pub enum Action {
 
 impl HistoryModel {
     pub fn load(config: &CaptureConfig) -> Self {
-        let items = load_library(config);
-        let rows = items
+        let library = load_library(config);
+        let rows = library
+            .items
             .into_iter()
             .map(|item| {
                 let thumbnail = build_thumbnail(&item);
@@ -434,6 +474,7 @@ impl HistoryModel {
         HistoryModel {
             config: config.clone(),
             rows,
+            index_error: library.index_error,
             pending_delete: None,
             exporting: None,
             feedback: None,
@@ -616,7 +657,16 @@ impl HistoryModel {
             );
         }
 
-        if self.rows.is_empty() {
+        if let Some(error) = &self.index_error {
+            list = list.push(
+                text(error.clone())
+                    .font(midgard::convert::ui_font_regular(theme))
+                    .size(theme.typography.role(TypeRole::Secondary).size)
+                    .color(theme.ground(Chrome::Window).text.secondary.into_iced()),
+            );
+        }
+
+        if self.rows.is_empty() && self.index_error.is_none() {
             list = list.push(
                 text("No captures yet.")
                     .font(midgard::convert::ui_font_regular(theme))
@@ -624,6 +674,8 @@ impl HistoryModel {
                     .color(theme.ground(Chrome::Window).text.tertiary.into_iced()),
             );
         } else {
+            // Empty when the index could not be read and there are no
+            // recordings; the sentence above already says why.
             for row_state in &self.rows {
                 list = list.push(row_view(
                     theme,
@@ -1134,10 +1186,55 @@ mod tests {
         .unwrap();
 
         let entries = storage::read_history_entries(&history_path)
+            .expect("read")
             .into_iter()
             .filter(|entry| entry.path.exists())
             .collect::<Vec<_>>();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].unix, 2);
+    }
+
+    // -- a damaged or unreadable library --------------------------------------
+
+    #[test]
+    fn an_unreadable_index_is_reported_and_recordings_are_still_listed() {
+        let dir = TempDir::new("load-unreadable");
+        fs::write(dir.path().join("Recording_2026-08-08_12-00-00.mkv"), b"a").unwrap();
+
+        // The index path is a directory, so reading it fails.
+        let library = load_library_from(Some(dir.path()), Some(dir.path()));
+        assert_eq!(library.items.len(), 1);
+        let message = library.index_error.expect("the failure is reported");
+        assert!(
+            message.starts_with("Couldn't read the screenshot history: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_missing_index_is_an_empty_library_without_an_error() {
+        let dir = TempDir::new("load-no-index");
+        let library = load_library_from(Some(&dir.path().join("history.jsonl")), Some(dir.path()));
+        assert_eq!(library.items, Vec::new());
+        assert_eq!(library.index_error, None);
+    }
+
+    #[test]
+    fn an_empty_screenshot_file_has_no_thumbnail_and_cannot_be_copied() {
+        // What a save that was killed part way can leave behind.
+        let dir = TempDir::new("empty-screenshot");
+        for format in ["png", "webp"] {
+            let path = dir.path().join(format!("Screenshot_empty.{format}"));
+            fs::write(&path, b"").unwrap();
+            let mut empty = entry(1, "unused", "fullscreen", format);
+            empty.path = path;
+
+            assert!(
+                build_thumbnail(&HistoryItem::Screenshot(empty.clone())).is_none(),
+                "{format}"
+            );
+            let err = clipboard_png(&empty).expect_err(format);
+            assert!(err.to_string().contains("is empty"), "{err}");
+        }
     }
 }

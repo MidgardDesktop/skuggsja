@@ -235,9 +235,8 @@ fn fps_filter() -> String {
 
 fn export_gif(source: &Path, out: &Path) -> Result<(), EncodeError> {
     // A scratch palette PNG next to the source, dot-prefixed like every
-    // other transient file this crate writes (`storage::write_atomically`'s
-    // own `.name.part` convention) — same filesystem as `source`, so no
-    // cross-mount surprises, removed in every exit path below.
+    // other transient file this crate writes — same filesystem as `source`,
+    // so no cross-mount surprises, removed in every exit path below.
     let palette = source.with_file_name(format!(
         ".{}-palette.png",
         source
