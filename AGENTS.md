@@ -786,6 +786,23 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     shot within ~150 ms of the one before can still catch its fade.
   - Any namespace a new layer-shell surface gets must start with
     `saola-capture`, or `wait_for_layers` does not count it.
+- **Quitting has one path and one limit** (`src/shutdown.rs`, issue #40). The
+  tray's Quit, SIGTERM and SIGINT all go through `main.rs::ask_to_quit`: tell
+  the recorder to stop and to refuse new recordings (`dbus::stop_for_quit`) →
+  start the clock → `Message::Shutdown`, which cancels an open selection and
+  clears the screen → wait for the surfaces, then for the recording →
+  `iced::exit()`. Three rules:
+  - **Never send `Message::Shutdown` or call `iced::exit()` directly.** Dropping
+    iced's runtime waits without a limit for running `spawn_blocking` work, and
+    a surface that is still mapped then keeps the keyboard.
+  - **The clock is a thread, and it ends the process with `_exit`.** It allows
+    5 s, or, while a recording is being saved, 15 s in which no ffmpeg child
+    reads or writes (`/proc/<pid>/io`). A file that is still being written has
+    no limit. It kills what is left of ffmpeg first, and no other child: app
+    windows outlive the daemon.
+  - **A recording is over when it is announced, not when the phase is `Idle`**:
+    `RecorderState::is_settled` also covers the D-Bus signal and the reply to a
+    waiting stop.
 - **Four surface lifecycles now exist, and a new surface picks one
   deliberately** (`main.rs`'s `SurfaceRole`): *permanent* (the flash —
   spawned at boot, never unmapped, toggles opacity; the only shape that
