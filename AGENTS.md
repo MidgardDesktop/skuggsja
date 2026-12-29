@@ -669,13 +669,16 @@ stacking a second exclusive-keyboard surface.
 **`StopRecording` blocks too, for the same reason and with the same
 safety** (Stage 11): it does not return until ffmpeg has flushed and the cast
 is torn down, so its reply *is* the saved path. Measured at ~0.22 s for a
-10 s Matroska recording. There is no fixed limit on finishing the file:
-ffmpeg is left alone while its `/proc/<pid>/io` counters move, gets SIGINT
-after 10 s without progress (or 30 s in all, for an audio input that never
-ends) and SIGKILL after 3 s more without progress
-(`ffmpeg_cli::FINISH_LIMITS`). The `h264` preset writes a hybrid fragmented
-MP4 (`+hybrid_fragmented`, one fragment a second, **ffmpeg 8.0 or later**): a
-file cut short still plays, and a finished one is an ordinary MP4. Do not add
+10 s Matroska recording. There is no fixed limit on finishing the file: an
+ffmpeg that is getting somewhere gets no signal. It counts as stuck after 10 s
+without I/O (`/proc/<pid>/io`; CPU time too for a software encoder), or 5 min
+in which the output file did not change; then it gets SIGINT, and SIGKILL 3 s
+later unless it moves again (`ffmpeg_cli::FINISH_LIMITS`). An ffmpeg that
+completes the file after SIGINT exits 255, which is a saved recording. The
+`h264` preset writes a hybrid fragmented MP4 (`+hybrid_fragmented`, one
+fragment a second, **ffmpeg 8.0 or later**, checked before the recording
+starts): a file cut short still plays, and a finished one is an ordinary MP4.
+Do not add
 `+faststart` back; it rewrites the whole file after the last frame.
 `StartRecording`, by contrast, returns as soon as the recording is **live**
 (negotiated, ffmpeg spawned, first frame written) — ~0.33 s measured, most of

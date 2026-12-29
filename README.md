@@ -31,7 +31,7 @@ Release tags are `v<version>`, such as `v0.1.0-dev.2`. A package version cannot 
 
 ### Build from source code
 
-These tools are needed: Rust 1.70 or later, ffmpeg 8.0 or later, libwayland-dev, libxkbcommon-dev, libpipewire-0.3-dev, and clang.
+These tools are needed: Rust 1.70 or later, ffmpeg (8.0 or later for the h264 preset), libwayland-dev, libxkbcommon-dev, libpipewire-0.3-dev, and clang.
 
 ```sh
 cargo build --release

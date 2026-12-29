@@ -800,6 +800,8 @@ pub enum EncodeError {
     /// required to phrase well (CLAUDE.md Boundaries: "Its absence is a clean
     /// runtime error naming the install command").
     FfmpegMissing,
+    /// The `ffmpeg` on `$PATH` cannot write the `h264` preset's MP4.
+    FfmpegTooOld,
     /// `ffmpeg` is present but could not be started (permissions, a broken
     /// `$PATH` entry, fork failure).
     Spawn(std::io::Error),
@@ -841,6 +843,11 @@ impl fmt::Display for EncodeError {
                 f,
                 "ffmpeg is not installed (or not on $PATH) — recording needs it: \
                  sudo pacman -S ffmpeg"
+            ),
+            EncodeError::FfmpegTooOld => write!(
+                f,
+                "the h264 preset needs ffmpeg 8.0 or newer — upgrade ffmpeg, or use \
+                 `--preset hevc` or `--preset av1`"
             ),
             EncodeError::Spawn(err) => write!(f, "could not start ffmpeg: {err}"),
             EncodeError::NoVaapiDevice { preset, probed } => {
