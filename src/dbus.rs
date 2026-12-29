@@ -503,6 +503,10 @@ fn await_first_frame(
     }
 }
 
+/// What a start that was cancelled by a stop answers.
+const STOPPED_WHILE_STARTING: &str =
+    "the recording was stopped while it was still starting — nothing was saved";
+
 /// Summarize how a recording ended into the single `Result` everything
 /// downstream (the waiting `StopRecording`, the signals, the toast) branches
 /// on.
@@ -959,9 +963,13 @@ impl CaptureService {
         &self,
         connection: &Connection,
         options: &crate::cli::RecordOptions,
+        stop: &Arc<AtomicBool>,
     ) -> Result<StartedRecording, String> {
         use crate::capture::screencast::{CastSession, CursorMode, PipeWireStream};
-        use crate::encode::{ffmpeg_cli, EncodePreset, NegotiatedGuard, RecordSpec, VideoSpec};
+        use crate::encode::{
+            ffmpeg_cli, EncodeError, EncodePreset, EncoderSink, NegotiatedGuard, RecordSpec,
+            VideoSpec,
+        };
 
         // 1.
         ffmpeg_cli::ensure_ffmpeg_available().map_err(|err| err.to_string())?;
@@ -1042,6 +1050,7 @@ impl CaptureService {
         let guard = NegotiatedGuard::new(video.clone());
         let output_dir = options.output_dir.clone();
         let audio_spec = audio.spec.clone();
+        let sink_stop = Arc::clone(stop);
         let sink = run_blocking(move || {
             let path =
                 crate::storage::allocate_recording_path(output_dir.as_deref(), preset.extension())
@@ -1054,19 +1063,23 @@ impl CaptureService {
             };
             let choice = ffmpeg_cli::choose_encoder(preset, vaapi_device.as_deref())
                 .map_err(|err| err.to_string())?;
-            let mut sink =
-                ffmpeg_cli::FfmpegSink::start(&spec, choice).map_err(|err| err.to_string())?;
+            let mut sink: Box<dyn EncoderSink> = Box::new(
+                ffmpeg_cli::FfmpegSink::start(&spec, choice, sink_stop)
+                    .map_err(|err| err.to_string())?,
+            );
             // The frame that was waited for in step 4 is the recording's
             // first frame, not a probe — dropping it would both lose a frame
             // and start ffmpeg's wallclock on nothing. **Stage 13** hands it
             // back afterwards rather than dropping it, so the pump can seal
             // the recording with it (`StartedRecording::first_frame`).
-            crate::encode::EncoderSink::write_video(&mut sink, &first_frame.bytes)
-                .map_err(|err| err.to_string())?;
-            Ok((
-                Box::new(sink) as Box<dyn crate::encode::EncoderSink>,
-                first_frame,
-            ))
+            if let Err(err) = sink.write_video(&first_frame.bytes) {
+                sink.abort();
+                return Err(match err {
+                    EncodeError::Interrupted => STOPPED_WHILE_STARTING.to_string(),
+                    err => err.to_string(),
+                });
+            }
+            Ok((sink, first_frame))
         })
         .await;
 
@@ -1476,15 +1489,16 @@ impl CaptureService {
         })?;
 
         // 1.
-        {
+        let stop = {
             let mut state = lock_recorder(&self.recorder);
             state
                 .begin_start(Instant::now())
                 .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
-        }
+            state.stop_flag()
+        };
 
         // 2.
-        let started = match self.spin_up(connection, &options).await {
+        let started = match self.spin_up(connection, &options, &stop).await {
             Ok(started) => started,
             Err(why) => {
                 eprintln!("skuggsja: daemon: StartRecording failed: {why}");
@@ -1494,7 +1508,6 @@ impl CaptureService {
         };
 
         // 3.
-        let stop = Arc::new(AtomicBool::new(false));
         let outcome = {
             let mut state = lock_recorder(&self.recorder);
             state.started(ActiveRecording {
@@ -1519,9 +1532,7 @@ impl CaptureService {
                 sink.abort();
                 stream.stop();
                 session.close().await;
-                let message =
-                    "the recording was stopped while it was still starting — nothing was saved"
-                        .to_string();
+                let message = STOPPED_WHILE_STARTING.to_string();
                 {
                     let mut state = lock_recorder(&self.recorder);
                     if let Some(active) = state.finished(Err(message.clone())) {

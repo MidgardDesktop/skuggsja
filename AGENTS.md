@@ -857,6 +857,16 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     That one transition is the whole defence against two concurrent
     recordings. Stop-while-starting is therefore expressible (the stop is
     remembered; the start unwinds itself on arrival) and was driven live.
+  - **No wait on ffmpeg is unbounded** (issue #38). A frame goes through a
+    non-blocking pipe: 10 s without a byte taken kills ffmpeg and reports that
+    it stopped responding, and a stop gives the frame in flight 2 s more. A
+    frame cut short closes the pipe, so nothing can follow it. The stop flag
+    exists from `begin_start` on (`RecorderState::stop_flag`), so a stop also
+    reaches the first frame. `ffmpeg -version` and the device lists get 5 s
+    each (`ffmpeg_cli::output_bounded`; no device list means no sound, with
+    the usual warning). Never call `Child::wait`, `Command::output` or a
+    blocking `write_all` on the recording path. The tests use shell scripts in
+    place of ffmpeg (`ffmpeg_cli::fakes`).
   - **A mid-recording renegotiation is fatal, on purpose.** ffmpeg's
     `-video_size` is fixed for a process's life and the raw pipe carries no
     framing, so a second `param_changed` at a different size would shear the
