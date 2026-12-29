@@ -315,7 +315,8 @@ impl<H> RecorderState<H> {
 /// Why [`pump_frames`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PumpOutcome {
-    /// Somebody set the stop flag — the normal end of a recording.
+    /// Somebody set the stop flag — the normal end of a recording. That is
+    /// the user, or the supervisor once the compositor closed the cast.
     StopRequested,
     /// The PipeWire stream ended (the compositor closed the cast, the user
     /// closed the recorded window, the node went away).
@@ -401,6 +402,17 @@ fn seal_last_frame(sink: &mut dyn EncoderSink, last: Option<&VideoFrame>) {
     }
 }
 
+/// A stream failure still waiting on the control channel, if there is one.
+///
+/// For an end the user did not ask for: before calling it a normal finish, look
+/// whether something broke.
+pub fn unread_failure(control: &Receiver<CastControl>) -> Option<String> {
+    control.try_iter().find_map(|message| match message {
+        CastControl::Error(why) => Some(why),
+        CastControl::Negotiated(_) | CastControl::Ended => None,
+    })
+}
+
 /// The loop proper. Split out of [`pump_frames`] so the closing frame has
 /// exactly one place to be written, rather than one per `return`.
 #[allow(clippy::too_many_arguments)]
@@ -466,7 +478,15 @@ fn pump_until_done(
             }
             // Not a failure — see [`POLL_INTERVAL`] and CAPTURE-RESEARCH D8.
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return PumpOutcome::StreamEnded,
+            // The pw thread hangs up after a failure too, and this loop is
+            // normally parked right here when it does, so the reason is still
+            // unread on the control channel.
+            Err(RecvTimeoutError::Disconnected) => {
+                return match unread_failure(control) {
+                    Some(why) => PumpOutcome::StreamError(why),
+                    None => PumpOutcome::StreamEnded,
+                }
+            }
         }
 
         if last_health.elapsed() >= HEALTH_INTERVAL {
@@ -1018,6 +1038,40 @@ mod tests {
             None,
         );
         assert_eq!(outcome, PumpOutcome::StreamEnded);
+    }
+
+    /// The PipeWire thread reports a failure and then hangs up, usually while
+    /// the pump is waiting for a frame. The hang-up must not hide the reason.
+    #[test]
+    fn a_failure_followed_by_a_hang_up_is_reported_as_the_failure() {
+        let (frames_tx, frames_rx) = channel::<VideoFrame>();
+        let (control_tx, control_rx) = channel();
+        let mut sink = FakeSink::new();
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Well inside one POLL_INTERVAL: the pump is parked by now.
+                std::thread::sleep(POLL_INTERVAL / 5);
+                control_tx
+                    .send(CastControl::Error("the connection was lost".to_string()))
+                    .unwrap();
+                drop(frames_tx);
+            });
+            pump_frames(
+                &frames_rx,
+                &control_rx,
+                &mut sink,
+                &AtomicBool::new(false),
+                &AtomicU64::new(0),
+                &guard_for(4, 4),
+                None,
+            )
+        });
+
+        assert_eq!(
+            outcome,
+            PumpOutcome::StreamError("the connection was lost".to_string())
+        );
     }
 
     /// A mid-stream renegotiation to a different size cannot be honoured

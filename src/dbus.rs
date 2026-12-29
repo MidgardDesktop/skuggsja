@@ -1138,10 +1138,10 @@ impl CaptureService {
         started: StartedRecording,
         stop: Arc<AtomicBool>,
     ) {
-        use crate::modules::recorder::{pump_frames, PumpOutcome};
+        use crate::modules::recorder::{pump_frames, unread_failure, PumpOutcome};
 
         let StartedRecording {
-            session,
+            mut session,
             stream,
             mut sink,
             guard,
@@ -1152,16 +1152,29 @@ impl CaptureService {
         let written = Arc::new(AtomicU64::new(0));
         let pump_written = Arc::clone(&written);
 
-        let pump = runtime.spawn_blocking(move || {
-            let outcome = pump_frames(
+        let pump_stop = Arc::clone(&stop);
+        // Set when it was the compositor, not the user, that raised `stop`.
+        let cast_closed = Arc::new(AtomicBool::new(false));
+        let pump_cast_closed = Arc::clone(&cast_closed);
+
+        let mut pump = runtime.spawn_blocking(move || {
+            let mut outcome = pump_frames(
                 stream.frames(),
                 stream.control(),
                 sink.as_mut(),
-                &stop,
+                &pump_stop,
                 &pump_written,
                 &guard,
                 Some(first_frame),
             );
+            // The pump checks the stop flag first, so a failure that arrived
+            // together with the closed cast is still unread. The user must hear
+            // about it rather than see a normal finish.
+            if outcome == PumpOutcome::StopRequested && pump_cast_closed.load(Ordering::Acquire) {
+                if let Some(why) = unread_failure(stream.control()) {
+                    outcome = PumpOutcome::StreamError(why);
+                }
+            }
             // Read the producer's drop counter *before* tearing the stream
             // down, while it still exists.
             let dropped = stream.dropped_frames();
@@ -1172,7 +1185,24 @@ impl CaptureService {
         });
 
         runtime.spawn(async move {
-            let (outcome, finished, dropped) = match pump.await {
+            // The compositor closing the cast (the recorded window closed, the
+            // output was unplugged) ends the recording exactly as a stop does:
+            // same flag, same teardown, same finish notice. PipeWire usually
+            // says so too, but this does not depend on it.
+            let pumped = tokio::select! {
+                pumped = &mut pump => pumped,
+                () = session.wait_closed() => {
+                    eprintln!("skuggsja: daemon: the compositor closed the cast");
+                    // Before the stop flag, so the pump cannot see one without
+                    // the other. A stop the user already asked for stays theirs.
+                    if !stop.load(Ordering::Acquire) {
+                        cast_closed.store(true, Ordering::Release);
+                    }
+                    stop.store(true, Ordering::Release);
+                    pump.await
+                }
+            };
+            let (outcome, finished, dropped) = match pumped {
                 Ok(result) => result,
                 // The blocking task panicked or was cancelled. Both the
                 // stream and the sink were dropped with it, and both have
@@ -2028,6 +2058,9 @@ pub(crate) fn spawn_window_process(mode: &str) -> Result<(), std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::screencast::{
+        fakes, CastControl, CastSession, CastTarget, CursorMode, VideoFrame,
+    };
     use crate::modules::recorder::PumpOutcome;
 
     /// The names other programs match on, from libmidgard's
@@ -2123,6 +2156,239 @@ mod tests {
         assert_eq!(
             message,
             "ffmpeg exited with status 1: No space left on device"
+        );
+    }
+
+    /// Counts what it was given and says when it was closed, which for the real
+    /// sink is when ffmpeg, and the microphone it holds open, is gone.
+    struct FakeSink {
+        written: Arc<AtomicU64>,
+        finished: Arc<AtomicBool>,
+        /// Every write waits here until the test drops the other end.
+        gate: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl crate::encode::EncoderSink for FakeSink {
+        fn write_video(&mut self, _bytes: &[u8]) -> Result<(), crate::encode::EncodeError> {
+            self.written.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.recv_timeout(fakes::PATIENCE);
+            Ok(())
+        }
+
+        fn poll_health(&mut self) -> Result<(), crate::encode::EncodeError> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>) -> Result<PathBuf, crate::encode::EncodeError> {
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(PathBuf::from("/tmp/Recording.mkv"))
+        }
+
+        fn abort(self: Box<Self>) {}
+
+        fn output_path(&self) -> &std::path::Path {
+            std::path::Path::new("/tmp/Recording.mkv")
+        }
+    }
+
+    /// A live recording with every service around it faked. The channel ends are
+    /// held here, so the stream itself never ends unless a test says so.
+    struct FakeRecording {
+        compositor: fakes::FakeCompositor,
+        control: std::sync::mpsc::Sender<CastControl>,
+        frames: std::sync::mpsc::Sender<VideoFrame>,
+        gate: std::sync::mpsc::Sender<()>,
+        written: Arc<AtomicU64>,
+        finished: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        recorder: SharedRecorder,
+        events: iced::futures::channel::mpsc::Receiver<DaemonEvent>,
+    }
+
+    fn small_frame(sequence: u64) -> VideoFrame {
+        VideoFrame {
+            width: 4,
+            height: 4,
+            bytes: vec![0; 64],
+            sequence,
+            captured_at: Instant::now(),
+        }
+    }
+
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + fakes::PATIENCE;
+        while !condition() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    impl FakeRecording {
+        async fn start() -> Option<Self> {
+            let compositor = fakes::FakeCompositor::start().await?;
+            let connection = compositor.client().await;
+            let session = CastSession::open(
+                &connection,
+                &CastTarget::Window { id: 7 },
+                CursorMode::Hidden,
+            )
+            .await
+            .unwrap();
+
+            let (control, control_rx) = std::sync::mpsc::channel();
+            let (frames, frames_rx) = std::sync::mpsc::channel();
+            let (gate, gate_rx) = std::sync::mpsc::channel();
+            let written = Arc::new(AtomicU64::new(0));
+            let finished = Arc::new(AtomicBool::new(false));
+            let started = StartedRecording {
+                session,
+                stream: fakes::stream_from_channels(control_rx, frames_rx),
+                sink: Box::new(FakeSink {
+                    written: Arc::clone(&written),
+                    finished: Arc::clone(&finished),
+                    gate: gate_rx,
+                }),
+                guard: crate::encode::NegotiatedGuard::new(crate::encode::VideoSpec::new(4, 4)),
+                first_frame: small_frame(0),
+            };
+
+            let (event_tx, events) = iced::futures::channel::mpsc::channel(4);
+            let recorder = SharedRecorder::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            {
+                let mut state = lock_recorder(&recorder);
+                state.begin_start(Instant::now()).unwrap();
+                state.started(ActiveRecording {
+                    stop: Arc::clone(&stop),
+                    waiter: None,
+                });
+            }
+            CaptureService {
+                events: event_tx,
+                recorder: recorder.clone(),
+            }
+            .spawn_recording_tasks(
+                tokio::runtime::Handle::current(),
+                connection,
+                started,
+                Arc::clone(&stop),
+            );
+            Some(Self {
+                compositor,
+                control,
+                frames,
+                gate,
+                written,
+                finished,
+                stop,
+                recorder,
+                events,
+            })
+        }
+
+        /// Park the pump inside a write, then leave a failure on the control
+        /// channel that it cannot have read yet.
+        async fn fail_behind_a_busy_pump(&self) {
+            self.frames.send(small_frame(1)).unwrap();
+            wait_until("a frame being written", || {
+                self.written.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            self.control
+                .send(CastControl::Error("the connection was lost".to_string()))
+                .unwrap();
+        }
+
+        async fn wait_for_stop_flag(&self) {
+            wait_until("the pump being told to stop", || {
+                self.stop.load(Ordering::SeqCst)
+            })
+            .await;
+        }
+    }
+
+    async fn next_event(
+        events: &mut iced::futures::channel::mpsc::Receiver<DaemonEvent>,
+    ) -> DaemonEvent {
+        use iced::futures::StreamExt;
+        tokio::time::timeout(fakes::PATIENCE, events.next())
+            .await
+            .expect("the recording never ended")
+            .expect("the daemon hung up")
+    }
+
+    /// The window closes, nobody asks for a stop, and PipeWire says nothing:
+    /// the compositor's word alone ends the recording, as a normal finish.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cast_the_compositor_closes_finishes_the_recording() {
+        let Some(mut recording) = FakeRecording::start().await else {
+            return;
+        };
+        drop(recording.gate);
+
+        recording.compositor.close_cast().await;
+
+        match next_event(&mut recording.events).await {
+            DaemonEvent::RecordingFinished { path } => assert_eq!(path, "/tmp/Recording.mkv"),
+            DaemonEvent::RecordingFailed { message } => {
+                panic!("reported as a failure: {message}")
+            }
+            _ => panic!("expected the usual finish notice"),
+        }
+        assert!(
+            recording.finished.load(Ordering::SeqCst),
+            "the encoder was closed"
+        );
+        assert_eq!(
+            recording.written.load(Ordering::SeqCst),
+            1,
+            "the closing frame"
+        );
+        assert!(!lock_recorder(&recording.recorder).is_active());
+        assert!(
+            !recording.compositor.was_stopped(),
+            "a closed session is not stopped"
+        );
+    }
+
+    /// PipeWire fails and the compositor closes the cast at the same moment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_cast_does_not_hide_a_failure_that_came_first() {
+        let Some(mut recording) = FakeRecording::start().await else {
+            return;
+        };
+        recording.fail_behind_a_busy_pump().await;
+        recording.compositor.close_cast().await;
+        recording.wait_for_stop_flag().await;
+        drop(recording.gate);
+
+        match next_event(&mut recording.events).await {
+            DaemonEvent::RecordingFailed { message } => {
+                assert!(message.contains("the connection was lost"), "{message}");
+                assert!(message.contains("/tmp/Recording.mkv"), "{message}");
+            }
+            DaemonEvent::RecordingFinished { .. } => panic!("the failure was shown as a success"),
+            _ => panic!("expected the failure notice"),
+        }
+    }
+
+    /// The user's own stop stays a normal finish, whatever else was going on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_stop_is_a_normal_finish_even_with_a_failure_waiting() {
+        let Some(recording) = FakeRecording::start().await else {
+            return;
+        };
+        recording.fail_behind_a_busy_pump().await;
+        let stopping = tokio::spawn({
+            let recorder = recording.recorder.clone();
+            async move { stop_recording_now(&recorder).await }
+        });
+        recording.wait_for_stop_flag().await;
+        drop(recording.gate);
+
+        assert_eq!(
+            stopping.await.unwrap(),
+            Ok("/tmp/Recording.mkv".to_string())
         );
     }
 }
