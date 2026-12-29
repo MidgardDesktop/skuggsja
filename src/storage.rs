@@ -13,7 +13,7 @@
 //! 3. **Reserve the name, then write atomically.** The name is claimed by
 //!    creating it empty (see [`Reservation`]), so two saves in the same
 //!    second cannot pick the same one. Every file then lands as its own
-//!    `.name.<pid>-<n>.part` in the target directory and is `rename`d over
+//!    `.skuggsja-<pid>-<n>.part` in the target directory and is `rename`d over
 //!    the claim. A `rename` within one filesystem is atomic, so a disk-full
 //!    mid-write never leaves a truncated `.webp` that opens as garbage.
 //! 4. **Clipboard.** Failures here warn and continue: the file is already on
@@ -254,7 +254,8 @@ fn save_capture_named(
         },
     };
 
-    let (stem, mut reservation) = Reservation::claim(&dir, base)?;
+    let writes_png = png_bytes.is_some();
+    let (stem, mut reservation) = Reservation::claim(&dir, base, writes_png)?;
     let path = dir.join(format!("{stem}.{primary_extension}"));
     reservation.fill(&path, &primary_bytes)?;
 
@@ -556,32 +557,42 @@ fn unique_stem_among(dir: &Path, base: &str, extensions: &[&str]) -> Result<Stri
     Err(StorageError::NoFreeFilename(dir.to_path_buf()))
 }
 
-/// A still capture's hold on one stem: an empty file under every image
-/// extension, each created with `create_new`.
+/// A still capture's hold on one stem: an empty `.webp`, and an empty `.png`
+/// when the save writes one, each created with `create_new`.
 ///
 /// Looking for a free name is not enough, because another save can take it
 /// between the look and the write. Creating the file is one atomic step in the
 /// kernel, so it also holds against a `shot --no-daemon` in another process,
 /// which no in-process lock could.
 ///
-/// Both extensions are claimed, always in [`IMAGE_EXTENSIONS`] order, so a
-/// PNG save and a WebP save cannot end up sharing a stem. Dropping the value
-/// removes every claim that was never filled: the extension this save had no
-/// use for, and all of them when the save failed.
+/// Every save creates the `.webp` first, whatever its format, and only its
+/// creator goes on, so a PNG save and a WebP save cannot end up sharing a
+/// stem. A save that writes no PNG then only checks that none is there, which
+/// spares one empty file should the process be killed. Dropping the value
+/// removes every claim that was never filled: the `.webp` of a PNG save, and
+/// all of them when the save failed.
 struct Reservation {
     unfilled: Vec<PathBuf>,
 }
 
 impl Reservation {
     /// Claims the first free stem: `base`, then `base-1`, `base-2`, …
-    fn claim(dir: &Path, base: &str) -> Result<(String, Self), StorageError> {
+    fn claim(dir: &Path, base: &str, writes_png: bool) -> Result<(String, Self), StorageError> {
         'stems: for _ in 0..MAX_FILENAME_ATTEMPTS {
             let stem = unique_stem(dir, base)?;
             let mut reservation = Reservation {
                 unfilled: Vec::new(),
             };
+            // `webp` comes first: it is the claim every save competes for.
             for extension in IMAGE_EXTENSIONS {
                 let path = dir.join(format!("{stem}.{extension}"));
+                if *extension == "png" && !writes_png {
+                    // A PNG save may have finished since `unique_stem` looked.
+                    if fs::symlink_metadata(&path).is_ok() {
+                        continue 'stems;
+                    }
+                    continue;
+                }
                 match create_new(&path) {
                     Ok(_) => reservation.unfilled.push(path),
                     // Another save got there first. Dropping `reservation`
@@ -626,12 +637,14 @@ fn create_new(path: &Path) -> io::Result<fs::File> {
 
 /// Creates a temporary file next to `path` that no other writer holds: the
 /// process id keeps processes apart, the counter keeps one process's writes
-/// apart, and `create_new` refuses anything left over under the same name.
-fn create_temp(path: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
+/// apart, and `create_new` refuses anything left over under the same name. The
+/// name does not contain the target's, so a target whose name is as long as
+/// the filesystem allows can still be written.
+fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".{name}.{}-{n}.part", std::process::id()));
+        let temp = path.with_file_name(format!(".skuggsja-{}-{n}.part", std::process::id()));
         match create_new(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -660,19 +673,31 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         source,
     };
 
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| failed(io::Error::other("the save path has no usable file name")))?;
-    let (temp, mut file) = create_temp(path, name).map_err(failed)?;
+    if path.file_name().is_none() {
+        // `with_file_name` would put the temporary file somewhere else.
+        return Err(failed(io::Error::other(
+            "the save path has no usable file name",
+        )));
+    }
+    let (temp, mut file) = create_temp(path).map_err(failed)?;
 
-    let written = file.write_all(bytes).and_then(|()| fs::rename(&temp, path));
+    let written = write_contents(&mut file, bytes).and_then(|()| fs::rename(&temp, path));
     if let Err(err) = written {
         // Don't leave a partial file behind.
         let _ = fs::remove_file(&temp);
         return Err(failed(err));
     }
     Ok(())
+}
+
+fn write_contents(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::WRITES_FAIL.get() {
+        // A disk that fills up part way through.
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    file.write_all(bytes)
 }
 
 // ---------------------------------------------------------------------
@@ -1126,6 +1151,13 @@ fn static_format(value: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Makes this thread's writes fail. Thread-local, so tests running
+        /// in parallel are not affected.
+        pub(super) static WRITES_FAIL: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
     /// A scratch directory unique to this test, removed on drop. Avoids
     /// `$HOME` entirely — no test in this module may write to a real save
     /// directory.
@@ -1508,19 +1540,19 @@ mod tests {
         let dir = TempDir::new("same-second");
         let barrier = std::sync::Barrier::new(usize::from(SAVES));
 
-        // Odd saves write a PNG, even ones a WebP with a PNG copy, so the two
-        // kinds also compete for each other's names.
+        // PNG, WebP, and WebP with a PNG copy, so the kinds also compete for
+        // each other's names.
         let saved: Vec<(u8, SavedCapture)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..SAVES)
                 .map(|n| {
                     let (dir, barrier) = (dir.path(), &barrier);
                     scope.spawn(move || {
-                        let format = if n % 2 == 0 {
-                            ImageFormat::Webp
-                        } else {
-                            ImageFormat::Png
+                        let (format, png_also) = match n % 3 {
+                            0 => (ImageFormat::Webp, false),
+                            1 => (ImageFormat::Webp, true),
+                            _ => (ImageFormat::Png, false),
                         };
-                        let options = options(dir, format, true);
+                        let options = options(dir, format, png_also);
                         let shade = n * 10;
                         let frame = solid_frame(shade);
                         barrier.wait();
@@ -1562,27 +1594,26 @@ mod tests {
                 assert_eq!(shade_of(sidecar), *shade);
             }
         }
-        // 24 pictures and 12 PNG copies: no temporary file, no empty
+        // 24 pictures and 8 PNG copies: no temporary file, no empty
         // placeholder.
-        assert_eq!(file_names(dir.path()).len(), 36);
+        assert_eq!(file_names(dir.path()).len(), 32);
     }
 
     #[test]
     fn a_failed_save_leaves_nothing_behind() {
         let dir = TempDir::new("failed-save");
-        // `<stem>.webp` is exactly the 255 bytes a file name may have, so the
-        // final name is fine and the longer temporary name is refused.
-        let base = "x".repeat(250);
         let options = options(dir.path(), ImageFormat::Webp, true);
 
+        WRITES_FAIL.set(true);
         let result = save_capture_named(
             &frame(8, 8),
             &options,
             ShotKind::Fullscreen,
             ClipboardOwner::DetachedHelper,
             None,
-            &base,
+            SAME_SECOND,
         );
+        WRITES_FAIL.set(false);
 
         assert!(
             matches!(result, Err(StorageError::Write { .. })),
@@ -1616,6 +1647,70 @@ mod tests {
             "one writer's bytes"
         );
         assert_eq!(file_names(dir.path()), ["shot.png"]);
+    }
+
+    /// What a process killed before it writes would leave behind.
+    #[test]
+    fn a_claim_creates_only_the_files_the_save_needs() {
+        for (writes_png, expected) in [(false, &["webp"][..]), (true, &["png", "webp"][..])] {
+            let dir = TempDir::new(&format!("claim-{writes_png}"));
+
+            let (stem, reservation) =
+                Reservation::claim(dir.path(), SAME_SECOND, writes_png).expect("free");
+
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|extension| format!("{stem}.{extension}"))
+                .collect();
+            assert_eq!(file_names(dir.path()), expected);
+            drop(reservation);
+            assert_eq!(file_names(dir.path()), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_dangling_link_still_occupies_a_screenshot_name() {
+        for extension in IMAGE_EXTENSIONS {
+            let dir = TempDir::new(&format!("dangling-{extension}"));
+            let link = dir.path().join(format!("{SAME_SECOND}.{extension}"));
+            std::os::unix::fs::symlink(dir.path().join("gone"), &link).expect("symlink");
+
+            let saved = save_capture_named(
+                &frame(8, 8),
+                &options(dir.path(), ImageFormat::Webp, false),
+                ShotKind::Fullscreen,
+                ClipboardOwner::DetachedHelper,
+                None,
+                SAME_SECOND,
+            )
+            .expect("takes the next name");
+
+            assert_eq!(saved.path, dir.path().join(format!("{SAME_SECOND}-1.webp")));
+            assert_eq!(fs::read_link(&link).ok(), Some(dir.path().join("gone")));
+            assert!(!dir.path().join("gone").exists());
+        }
+    }
+
+    #[test]
+    fn a_dangling_link_still_occupies_a_recording_name() {
+        let dir = TempDir::new("dangling-recording");
+        let base = "Recording_2026-08-08_17-04-09";
+        let link = dir.path().join(format!("{base}.mp4"));
+        std::os::unix::fs::symlink(dir.path().join("gone"), link).expect("symlink");
+
+        let stem = unique_stem_among(dir.path(), base, VIDEO_EXTENSIONS).expect("free");
+        assert_eq!(stem, format!("{base}-1"));
+    }
+
+    #[test]
+    fn a_name_of_the_longest_allowed_length_can_be_written() {
+        let dir = TempDir::new("long-name");
+        let name = format!("{}.png", "x".repeat(251));
+        assert_eq!(name.len(), 255);
+
+        write_atomically(&dir.path().join(&name), b"hello").expect("write");
+
+        assert_eq!(file_names(dir.path()), [name]);
     }
 
     // -- encoders ----------------------------------------------------------
