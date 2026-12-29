@@ -763,9 +763,19 @@ pub fn ffmpeg_args(spec: &RecordSpec, choice: &EncoderChoice, loglevel: &str) ->
     }
 
     if spec.preset == EncodePreset::H264 {
-        // MP4 only: moves the index to the front so the file is seekable
-        // before it is fully downloaded/copied. Meaningless for Matroska.
-        push(&mut args, &["-movflags", "+faststart"]);
+        // MP4 only; Matroska survives truncation by design. The file is
+        // written in fragments, so one that is cut short still plays, and a
+        // finished one is turned into an ordinary MP4 by adding the index at
+        // the end. Not `+faststart`: it rewrites the whole file after the
+        // last frame, and a kill during that left nothing playable. Needs
+        // ffmpeg 8.0.
+        push(&mut args, &["-movflags", "+hybrid_fragmented"]);
+        // A fragment a second (in microseconds), because keyframes can be
+        // minutes apart on a screen that rarely changes.
+        push(&mut args, &["-frag_duration", "1000000"]);
+        // Each fragment goes to disk at once. Without this a quiet screen's
+        // small fragments wait in ffmpeg's buffer and are lost with it.
+        push(&mut args, &["-flush_packets", "1"]);
     }
 
     args.push("-f".to_string());
@@ -790,6 +800,8 @@ pub enum EncodeError {
     /// required to phrase well (CLAUDE.md Boundaries: "Its absence is a clean
     /// runtime error naming the install command").
     FfmpegMissing,
+    /// The `ffmpeg` on `$PATH` cannot write the `h264` preset's MP4.
+    FfmpegTooOld,
     /// `ffmpeg` is present but could not be started (permissions, a broken
     /// `$PATH` entry, fork failure).
     Spawn(std::io::Error),
@@ -831,6 +843,11 @@ impl fmt::Display for EncodeError {
                 f,
                 "ffmpeg is not installed (or not on $PATH) — recording needs it: \
                  sudo pacman -S ffmpeg"
+            ),
+            EncodeError::FfmpegTooOld => write!(
+                f,
+                "the h264 preset needs ffmpeg 8.0 or newer — upgrade ffmpeg, or use \
+                 `--preset hevc` or `--preset av1`"
             ),
             EncodeError::Spawn(err) => write!(f, "could not start ffmpeg: {err}"),
             EncodeError::NoVaapiDevice { preset, probed } => {
@@ -1334,11 +1351,11 @@ mod tests {
         assert!(line.contains("-vaapi_device /dev/dri/renderD128"), "{line}");
         assert!(line.contains("-c:v hevc_vaapi -b:v 20M"), "{line}");
         assert!(line.contains("-f matroska /tmp/out.mkv"), "{line}");
-        assert!(!line.contains("faststart"), "{line}");
+        assert!(!line.contains("movflags"), "{line}");
     }
 
     #[test]
-    fn the_h264_preset_is_mp4_with_faststart() {
+    fn the_h264_preset_is_a_hybrid_fragmented_mp4() {
         let choice = EncoderChoice {
             encoder: VideoEncoder::H264Vaapi,
             vaapi_device: Some(dev("renderD129")),
@@ -1347,7 +1364,12 @@ mod tests {
         recording.path = PathBuf::from("/tmp/out.mp4");
         let line = joined(&ffmpeg_args(&recording, &choice, "warning"));
         assert!(line.contains("-c:v h264_vaapi -b:v 20M"), "{line}");
-        assert!(line.contains("-movflags +faststart"), "{line}");
+        assert!(line.contains("-movflags +hybrid_fragmented"), "{line}");
+        // Microseconds: what a killed ffmpeg can lose.
+        assert!(line.contains("-frag_duration 1000000"), "{line}");
+        assert!(line.contains("-flush_packets 1"), "{line}");
+        // The index is never moved to the front: that rewrites the whole file.
+        assert!(!line.contains("faststart"), "{line}");
         assert!(line.contains("-f mp4 /tmp/out.mp4"), "{line}");
     }
 
