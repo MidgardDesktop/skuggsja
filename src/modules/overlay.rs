@@ -704,6 +704,11 @@ impl Overlay {
         }
     }
 
+    /// The name of the output this overlay covers.
+    pub fn output_name(&self) -> &str {
+        &self.output.name
+    }
+
     /// The current selection, in surface-logical coordinates — `None` until
     /// the first real drag, and again after a drag too small to be anything
     /// but a stray click.

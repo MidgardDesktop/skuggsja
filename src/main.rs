@@ -959,9 +959,29 @@ impl Daemon {
                 )
             }
             Message::SurfaceClosed(id) => {
+                // The compositor closed the overlay: the daemon forgets the Id
+                // before it asks for a removal itself. The task would ask for
+                // one now, which `iced_layershell` keeps forever when the
+                // surface is already gone.
+                if self.overlay_surface == Some(id) {
+                    let _ = self.cancel_selection();
+                }
                 self.closing.remove(&id);
                 self.answer_cleared();
                 Task::none()
+            }
+            Message::ScreensConnected(screens) => {
+                let lost = self.overlay.as_ref().is_some_and(|overlay| {
+                    !screens.iter().any(|screen| screen == overlay.output_name())
+                });
+                if !lost {
+                    return Task::none();
+                }
+                eprintln!(
+                    "skuggsja: daemon: the screen with the region selection is gone — \
+                     the selection is cancelled"
+                );
+                self.cancel_selection()
             }
             // A tick changes nothing in `self.countdown` (the countdown's
             // own `Instant` is fixed at trigger time — see
@@ -1087,6 +1107,12 @@ impl Daemon {
                 overlay_event_subscription()
             } else {
                 Subscription::none()
+            },
+            // Keyed on the surface, so that every selection starts with a
+            // fresh list: its screen may be gone before the overlay maps.
+            match self.overlay_surface {
+                Some(id) => Subscription::run_with(id, screens_stream),
+                None => Subscription::none(),
             },
         ])
     }
@@ -1599,6 +1625,11 @@ fn overlay_event_subscription() -> Subscription<Message> {
     })
 }
 
+/// The connected screens, while the overlay `_overlay` is up.
+fn screens_stream(_overlay: &window::Id) -> impl Stream<Item = Message> {
+    capture::outputs::watch().map(Message::ScreensConnected)
+}
+
 /// Spawns `skuggsja window edit <path>` detached — a toast click
 /// (PLAN.md Stage 6, task 2). Same shape as `dbus::spawn_daemon_detached`
 /// and `storage::spawn_clipboard_helper`: `current_exe()`, redirected
@@ -1745,6 +1776,9 @@ enum Message {
     SurfaceOpened(window::Id),
     /// A surface of this daemon was destroyed.
     SurfaceClosed(window::Id),
+    /// The names of all connected screens. Cancels a selection whose screen is
+    /// not among them.
+    ScreensConnected(Vec<String>),
     /// Wraps [`modules::countdown::Message`] (just `Tick`) — the pill's own
     /// gated redraw-and-recheck timer, the same shape [`Message::Flash`]
     /// uses for the flash's fade.
@@ -1945,6 +1979,9 @@ fn dbus_worker_stream(shared: &SharedState) -> impl Stream<Item = Message> {
                         }
                         dbus::DaemonEvent::ClearScreen { cleared } => Message::ClearScreen(cleared),
                         dbus::DaemonEvent::ScreenReleased => Message::ScreenReleased,
+                        dbus::DaemonEvent::ScreensConnected(screens) => {
+                            Message::ScreensConnected(screens)
+                        }
                         dbus::DaemonEvent::RecordingFailed { message } => {
                             Message::RecordingFailed(message)
                         }
@@ -2137,6 +2174,56 @@ mod tests {
             Ok(dbus::RegionOutcome::Unavailable(_))
         ));
         assert!(daemon.overlay_surface.is_none());
+    }
+
+    fn screens(daemon: &mut Daemon, connected: &[&str]) {
+        let connected = connected.iter().map(ToString::to_string).collect();
+        let _ = daemon.update(Message::ScreensConnected(connected));
+    }
+
+    fn assert_cancelled_and_ready_for_the_next(
+        daemon: &mut Daemon,
+        answer: &mut mpsc::Receiver<dbus::RegionOutcome>,
+    ) {
+        assert_eq!(answer.try_recv().ok(), Some(dbus::RegionOutcome::Cancelled));
+        assert!(daemon.overlay.is_none() && daemon.overlay_surface.is_none());
+
+        let (reply, mut next) = mpsc::channel(1);
+        let _ = daemon.update(selection_request(reply));
+        assert!(daemon.overlay_surface.is_some(), "the next one opens");
+        assert!(next.try_recv().is_err(), "and waits for the user");
+    }
+
+    #[test]
+    fn a_selection_is_cancelled_when_its_screen_is_unplugged() {
+        let (mut daemon, _, mut answer) = selecting();
+        screens(&mut daemon, &["eDP-1"]);
+        assert_cancelled_and_ready_for_the_next(&mut daemon, &mut answer);
+    }
+
+    #[test]
+    fn a_selection_is_cancelled_when_the_compositor_closes_its_surface() {
+        let (mut daemon, overlay, mut answer) = selecting();
+        let _ = daemon.update(Message::SurfaceClosed(overlay));
+        assert!(
+            daemon.closing.is_empty(),
+            "the next shot has nothing to wait for"
+        );
+        assert_cancelled_and_ready_for_the_next(&mut daemon, &mut answer);
+    }
+
+    #[test]
+    fn a_selection_stays_when_another_screen_or_surface_goes() {
+        let (mut daemon, overlay, mut answer) = selecting();
+        warn(&mut daemon);
+        let toast = daemon.toast_surface.expect("a toast is up");
+        screens(&mut daemon, &["DP-2", "eDP-1"]);
+        screens(&mut daemon, &["DP-2"]);
+        let _ = daemon.update(Message::SurfaceClosed(toast));
+
+        assert_eq!(daemon.overlay_surface, Some(overlay));
+        assert!(daemon.overlay.is_some());
+        assert!(answer.try_recv().is_err(), "the caller still waits");
     }
 
     fn warn(daemon: &mut Daemon) {

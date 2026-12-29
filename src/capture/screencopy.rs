@@ -1175,6 +1175,12 @@ fn niri_logical_outputs() -> Option<HashMap<String, NiriLogical>> {
     Some(map)
 }
 
+/// The names of the outputs that are connected and switched on, or `None` if
+/// niri can't be reached.
+pub(super) fn niri_output_names() -> Option<Vec<String>> {
+    Some(niri_logical_outputs()?.into_keys().collect())
+}
+
 /// The focused output's name, or `None` if niri can't be reached or nothing
 /// is focused.
 fn niri_focused_output_name() -> Option<String> {

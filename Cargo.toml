@@ -356,15 +356,18 @@ pipewire = { version = "0.10", features = ["v0_3_33"] }
 #     other (`shutter::Line`). It hands out its permits in order and can be closed when
 #     the daemon quits; `futures`' mutex does neither. zbus turns the feature on
 #     anyway, so this builds nothing new.
-# `net`/`process` are deliberately not listed: zbus's own `tokio` feature (see
-# above) already pulls whatever socket I/O it needs and Cargo unifies features across
-# the graph (a second declaration here would be a no-op, not a smaller build); nothing
+#   - `net` and `io-util`: the connection to niri's event stream
+#     (`capture::outputs`), which must end when nobody listens. `niri-ipc`'s own
+#     socket blocks a thread that nothing can stop. zbus turns both on anyway.
+# `process` is deliberately not listed: nothing
 # in this crate yet needs `tokio::process` (the daemon is
 # spawned with `std::process::Command`, deliberately fire-and-forget — see
 # `dbus::spawn_daemon_detached`'s doc comment).
 tokio = { version = "1", default-features = false, features = [
     "rt-multi-thread",
+    "io-util",
     "macros",
+    "net",
     "signal",
     "sync",
     "time",

@@ -134,10 +134,39 @@ struct CaptureService {
     /// costs no picture. `main.rs` refuses a second overlay too, but it hears
     /// of the request only with the picture in it.
     selection: tokio::sync::Mutex<()>,
+    /// The screen of the selection that is open now. Not cleared when it ends:
+    /// it is read only while `selection` is locked.
+    selection_screen: Mutex<Option<String>>,
+    /// Which screens are connected; blocking. A field, so that tests can
+    /// unplug one.
+    connected_screens: fn() -> Option<Vec<String>>,
 }
 
 /// What a second region request hears while a selection is open.
 const SELECTION_OPEN: &str = "a region selection is already in progress";
+
+/// How long the copy of the screen behind a selection may take. A copy that
+/// never ends would otherwise refuse every later selection. Longer than
+/// everything `shutter::take` waits for, so that it gives the screen back to
+/// the notifications before it is dropped.
+const COPY_LIMIT: Duration = Duration::from_secs(20);
+const _: () = assert!(
+    COPY_LIMIT.as_secs()
+        > crate::shutter::CLEAR_LIMIT.as_secs() + crate::shutter::CAPTURE_LIMIT.as_secs()
+);
+
+/// How long a new request waits for niri's list of screens, and then for a
+/// selection on an unplugged screen to end.
+const UNPLUGGED_LIMIT: Duration = Duration::from_secs(1);
+
+/// What a selection starts from: the picture behind the overlay, the screen it
+/// shows, and the window that was focused then, for the toolbar's Window
+/// button. Without a focused window that button is disabled.
+struct Frozen {
+    frame: crate::capture::Frame,
+    output: crate::capture::OutputInfo,
+    focused_window: Option<crate::capture::WindowRef>,
+}
 
 /// What a shot brings to the line.
 enum Picture {
@@ -318,6 +347,9 @@ pub enum DaemonEvent {
     /// The picture is taken (or will not be): the toasts may come back.
     /// Exactly one follows every [`Self::ClearScreen`].
     ScreenReleased,
+    /// The names of all connected screens, sent when a new selection finds an
+    /// open one whose screen is not among them. The daemon cancels that one.
+    ScreensConnected(Vec<String>),
     /// **Stage 11.** A recording ended badly — the encoder died (a full disk
     /// is the realistic case), the cast collapsed, or ffmpeg refused the
     /// stream. PLAN.md Stage 11 task 2: "disk-full and mid-stream-death
@@ -567,7 +599,98 @@ impl CaptureService {
             recorder,
             line,
             selection: tokio::sync::Mutex::new(()),
+            selection_screen: Mutex::new(None),
+            connected_screens: crate::capture::outputs::connected,
         }
+    }
+
+    /// The right to open a selection, or the refusal while another is open.
+    ///
+    /// A selection whose screen is gone does not count. The daemon normally
+    /// cancels it by itself (`capture::outputs::watch`); if it missed that,
+    /// this tells it and waits for the selection to end.
+    async fn open_selection(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        if let Ok(selection) = self.selection.try_lock() {
+            return Ok(selection);
+        }
+        let refused = || SELECTION_OPEN.to_string();
+        let screen = self.selection_screen().clone().ok_or_else(refused)?;
+        let ask = self.connected_screens;
+        let answer = run_blocking(move || Ok(ask()));
+        let Ok(Ok(Some(connected))) = tokio::time::timeout(UNPLUGGED_LIMIT, answer).await else {
+            return Err(refused());
+        };
+        if connected.contains(&screen) {
+            return Err(refused());
+        }
+        let _ = self
+            .events
+            .clone()
+            .try_send(DaemonEvent::ScreensConnected(connected));
+        tokio::time::timeout(UNPLUGGED_LIMIT, self.selection.lock())
+            .await
+            .map_err(|_| refused())
+    }
+
+    fn selection_screen(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.selection_screen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lets the user select on top of the picture that `copy` takes, for a
+    /// shot or for a recording. One selection at a time: `copy` does not run
+    /// while another is open.
+    async fn select(
+        &self,
+        copy: impl std::future::Future<Output = Result<Frozen, String>>,
+    ) -> Result<
+        (
+            crate::capture::Frame,
+            crate::capture::OutputInfo,
+            RegionOutcome,
+        ),
+        String,
+    > {
+        use iced::futures::StreamExt;
+
+        let _selection = self.open_selection().await?;
+        let Frozen {
+            frame,
+            output,
+            focused_window,
+        } = tokio::time::timeout(COPY_LIMIT, copy).await.map_err(|_| {
+            format!(
+                "the screen could not be copied within {} s",
+                COPY_LIMIT.as_secs()
+            )
+        })??;
+
+        // See `DaemonEvent::BeginRegion`'s doc comment for why the handle is a
+        // copy and the `Frame` stays here.
+        let handle = iced::widget::image::Handle::from_rgba(
+            frame.width(),
+            frame.height(),
+            frame.pixels().to_vec(),
+        );
+        let (reply, mut replies) = iced::futures::channel::mpsc::channel::<RegionOutcome>(1);
+        *self.selection_screen() = Some(output.name.clone());
+        self.events
+            .clone()
+            .try_send(DaemonEvent::BeginRegion {
+                frame: handle,
+                output: output.clone(),
+                focused_window,
+                reply,
+            })
+            .map_err(|_| {
+                "could not reach the daemon's overlay (its event loop is busy or gone)".to_string()
+            })?;
+
+        // A dropped sender (the daemon exited mid-selection) reads as a
+        // cancel: nothing was selected, and nothing should be saved.
+        let outcome = replies.next().await.unwrap_or(RegionOutcome::Cancelled);
+        Ok((frame, output, outcome))
     }
 
     /// Everything a shot does before it joins the line: settle what it is a
@@ -701,71 +824,35 @@ impl CaptureService {
         &self,
         options: &Arc<crate::cli::CaptureOptions>,
     ) -> Result<Picture, String> {
-        use iced::futures::StreamExt;
-
         // 1. Freeze. `--delay` is honoured here, before the overlay maps, so
         //    the frozen frame shows the delayed state rather than delaying
         //    the *selection*. `shutter::take` also keeps the countdown and
         //    the toasts out of the frozen frame, and has sent
         //    `ScreenReleased` by the time it returns, so the toasts come
         //    back before the overlay below maps and stay underneath it.
+        //
+        //    `select` comes after the delay: a request that is still counting
+        //    down has no selection open, and must not refuse another one.
         crate::shutter::wait(&self.events, options.delay).await;
-        // Only now: a request that is still counting down has no selection
-        // open, and must not refuse another one.
-        let selection = self
-            .selection
-            .try_lock()
-            .map_err(|_| SELECTION_OPEN.to_string())?;
         let freeze_options = Arc::clone(options);
-        let (frame, output) = crate::shutter::take(
+        let copy = crate::shutter::take(
             &self.events,
             crate::capture::screencopy::wait_for_layers,
             move || {
                 let backend = crate::capture::screencopy::ScreencopyBackend::new();
-                crate::capture::freeze_focused_output(&backend, &freeze_options)
-                    .map_err(|err| err.to_string())
+                let (frame, output) =
+                    crate::capture::freeze_focused_output(&backend, &freeze_options)
+                        .map_err(|err| err.to_string())?;
+                Ok(Frozen {
+                    frame,
+                    output,
+                    focused_window: backend.focused_window().ok().flatten(),
+                })
             },
-        )
-        .await?;
-
-        // 1b. Also resolve the focused window, best-effort (Stage 8) — see
-        //     `DaemonEvent::BeginRegion::focused_window`'s doc comment. A
-        //     failure here (or a `run_blocking` panic) degrades to "nothing
-        //     focused" rather than failing the whole region flow: the
-        //     Window toolbar button simply renders disabled, which is the
-        //     same honest answer a real "nothing is focused" gives.
-        let focused_window = run_blocking(|| {
-            let backend = crate::capture::screencopy::ScreencopyBackend::new();
-            Ok::<_, String>(backend.focused_window().ok().flatten())
-        })
-        .await
-        .unwrap_or(None);
-
-        // 2. Ask. See `DaemonEvent::BeginRegion`'s doc comment for why the
-        //    handle is a copy and the `Frame` stays here.
-        let handle = iced::widget::image::Handle::from_rgba(
-            frame.width(),
-            frame.height(),
-            frame.pixels().to_vec(),
         );
-        let (reply, mut replies) = iced::futures::channel::mpsc::channel::<RegionOutcome>(1);
-        self.events
-            .clone()
-            .try_send(DaemonEvent::BeginRegion {
-                frame: handle,
-                output: output.clone(),
-                focused_window,
-                reply,
-            })
-            .map_err(|_| {
-                "could not reach the daemon's overlay (its event loop is busy or gone)".to_string()
-            })?;
 
-        // 3. Wait. A dropped sender (the daemon exited mid-selection) reads
-        //    as a cancel: nothing was selected, and nothing should be saved.
-        let outcome = replies.next().await.unwrap_or(RegionOutcome::Cancelled);
-
-        drop(selection);
+        // 2 and 3. Ask, and wait.
+        let (frame, output, outcome) = self.select(copy).await?;
 
         // 4. Crop, or — for the toolbar's Window button (Stage 8) — nothing:
         //    that is an entirely different capture mechanism
@@ -912,18 +999,10 @@ impl CaptureService {
         }
     }
 
-    /// Maps the selection overlay over a frozen frame of the focused output
-    /// and waits for the user, **for a recording** — the region-recording
-    /// twin of [`Self::interactive_region`]'s own step 1/2/3, kept separate
-    /// rather than shared because the two callers diverge in what they do
-    /// with the *frame* afterwards (a screenshot crops and saves it; a
-    /// recording discards it — the frame only ever existed so the overlay had
-    /// something to show behind the selection rectangle, and the actual
-    /// recording is a fresh, independent screencast of whatever the user
-    /// picked) and in what options type each has in scope
-    /// (`CaptureOptions` vs. `RecordOptions`, which is also why this takes a
-    /// bare `cursor: bool` rather than either options struct — the one field
-    /// both freeze and this call actually need).
+    /// The selection for a recording: [`Self::select`] over a picture of the
+    /// focused output. Unlike a shot, which crops the picture
+    /// ([`Self::interactive_region`]), a recording drops it: it was only the
+    /// background of the overlay, and the recording is a cast of its own.
     ///
     /// Returns the [`crate::capture::OutputInfo`] the frame came from
     /// alongside the outcome, since a confirmed [`RegionOutcome::Selected`]
@@ -933,50 +1012,19 @@ impl CaptureService {
         &self,
         cursor: bool,
     ) -> Result<(crate::capture::OutputInfo, RegionOutcome), String> {
-        use iced::futures::StreamExt;
-
-        let _selection = self
-            .selection
-            .try_lock()
-            .map_err(|_| SELECTION_OPEN.to_string())?;
-        let (frame, output) = run_blocking(move || {
+        let copy = run_blocking(move || {
             let backend = crate::capture::screencopy::ScreencopyBackend::new();
             let output = backend.focused_output().map_err(|err| err.to_string())?;
             let frame = backend
                 .capture_output(&output.name, cursor)
                 .map_err(|err| err.to_string())?;
-            Ok((frame, output))
-        })
-        .await?;
-
-        // Best-effort, same degrade-to-"nothing focused" posture
-        // `interactive_region`'s own step 1b documents.
-        let focused_window = run_blocking(|| {
-            let backend = crate::capture::screencopy::ScreencopyBackend::new();
-            Ok::<_, String>(backend.focused_window().ok().flatten())
-        })
-        .await
-        .unwrap_or(None);
-
-        let handle = iced::widget::image::Handle::from_rgba(
-            frame.width(),
-            frame.height(),
-            frame.pixels().to_vec(),
-        );
-        let (reply, mut replies) = iced::futures::channel::mpsc::channel::<RegionOutcome>(1);
-        self.events
-            .clone()
-            .try_send(DaemonEvent::BeginRegion {
-                frame: handle,
-                output: output.clone(),
-                focused_window,
-                reply,
+            Ok(Frozen {
+                frame,
+                output,
+                focused_window: backend.focused_window().ok().flatten(),
             })
-            .map_err(|_| {
-                "could not reach the daemon's overlay (its event loop is busy or gone)".to_string()
-            })?;
-
-        let outcome = replies.next().await.unwrap_or(RegionOutcome::Cancelled);
+        });
+        let (_, output, outcome) = self.select(copy).await?;
         Ok((output, outcome))
     }
 
@@ -2471,6 +2519,101 @@ mod tests {
         let recording = service.begin_interactive_region(false).await;
         assert_eq!(recording.err().as_deref(), Some(SELECTION_OPEN));
         assert!(events.try_recv().is_err());
+    }
+
+    /// A service on two screens that has lost DP-2, and its event channel.
+    fn service_without_dp_2() -> (
+        Arc<CaptureService>,
+        iced::futures::channel::mpsc::Receiver<DaemonEvent>,
+    ) {
+        let (events, received) = iced::futures::channel::mpsc::channel(4);
+        let mut service = CaptureService::new(
+            events,
+            SharedRecorder::default(),
+            crate::shutter::Line::default(),
+        );
+        service.connected_screens = || Some(vec!["eDP-1".to_string()]);
+        (Arc::new(service), received)
+    }
+
+    /// Asks for a selection on `screen`, with a copy that works at once.
+    fn select_on(
+        service: &Arc<CaptureService>,
+        screen: &str,
+    ) -> tokio::task::JoinHandle<Result<RegionOutcome, String>> {
+        let service = Arc::clone(service);
+        let mut output = crate::modules::overlay::tests::output_at(0, 0);
+        output.name = screen.to_string();
+        let frozen = Frozen {
+            frame: crate::capture::Frame::new(1, 1, 1.0, vec![0; 4]).expect("one pixel"),
+            output,
+            focused_window: None,
+        };
+        tokio::spawn(async move {
+            let (_, _, outcome) = service.select(async { Ok(frozen) }).await?;
+            Ok(outcome)
+        })
+    }
+
+    /// The daemon missed that the screen went away, so the next request finds
+    /// the old selection still open.
+    #[tokio::test]
+    async fn a_new_selection_replaces_one_on_an_unplugged_screen() {
+        let (service, mut events) = service_without_dp_2();
+        let old = select_on(&service, "DP-2");
+        let DaemonEvent::BeginRegion { mut reply, .. } = next_event(&mut events).await else {
+            panic!("the first selection opens");
+        };
+
+        let new = select_on(&service, "eDP-1");
+        match next_event(&mut events).await {
+            DaemonEvent::ScreensConnected(screens) => assert_eq!(screens, ["eDP-1"]),
+            _ => panic!("the daemon hears which screens are left"),
+        }
+        reply.try_send(RegionOutcome::Cancelled).unwrap();
+        assert_eq!(old.await.unwrap(), Ok(RegionOutcome::Cancelled));
+
+        let DaemonEvent::BeginRegion {
+            output, mut reply, ..
+        } = next_event(&mut events).await
+        else {
+            panic!("the second selection opens");
+        };
+        assert_eq!(output.name, "eDP-1");
+        reply.try_send(RegionOutcome::Cancelled).unwrap();
+        assert_eq!(new.await.unwrap(), Ok(RegionOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_selection_on_a_connected_screen_still_refuses_the_next() {
+        let (service, mut events) = service_without_dp_2();
+        let _old = select_on(&service, "eDP-1");
+        let DaemonEvent::BeginRegion { reply: _reply, .. } = next_event(&mut events).await else {
+            panic!("the first selection opens");
+        };
+
+        let new = select_on(&service, "eDP-1").await.unwrap();
+        assert_eq!(new, Err(SELECTION_OPEN.to_string()));
+        assert!(events.try_recv().is_err(), "the open one is left alone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_never_ends_does_not_refuse_later_selections() {
+        let (service, mut events) = service_without_dp_2();
+        let started = tokio::time::Instant::now();
+        let stuck = service.select(std::future::pending());
+        let stuck = tokio::time::timeout(COPY_LIMIT * 2, stuck).await;
+        let Err(error) = stuck.expect("it gives up") else {
+            panic!("nothing was copied");
+        };
+        assert_eq!(error, "the screen could not be copied within 20 s");
+        assert_eq!(started.elapsed().as_secs(), COPY_LIMIT.as_secs());
+
+        let _next = select_on(&service, "eDP-1");
+        assert!(matches!(
+            next_event(&mut events).await,
+            DaemonEvent::BeginRegion { .. }
+        ));
     }
 
     /// The user's own stop stays a normal finish, whatever else was going on.

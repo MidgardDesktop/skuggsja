@@ -792,7 +792,15 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     (15 s) the notifications may show again. The stuck shot's caller still gets
     its path if the call ever ends.
   - **One selection at a time, checked before the screen is copied**
-    (`CaptureService::selection`), for shots and recordings alike.
+    (`CaptureService::select`), for shots and recordings alike. That copy has
+    a limit too (`COPY_LIMIT`, 20 s), or a stuck one would refuse every later
+    selection.
+  - **A selection ends with its screen** (issue #44). `iced_layershell` 0.19.1
+    reports nothing for the surface of an unplugged screen if that surface was
+    opened on a named output, as the overlay is. So while a selection is open
+    the daemon follows niri's event stream (`capture::outputs::watch`) and
+    cancels it when its screen is no longer listed. If that was missed, the
+    next region request notices it (`CaptureService::open_selection`).
   - Quitting closes the line (`Line::close`): shots that still wait fail with
     "the daemon is shutting down".
   - **Never wait for a delay inside `spawn_blocking`.** The pool has 512
