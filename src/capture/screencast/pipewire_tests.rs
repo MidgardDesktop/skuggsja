@@ -84,6 +84,31 @@ fn a_stream_never_moves_to_another_source() {
     assert_eq!(errors_until_ended(&stream), Vec::<String>::new());
 }
 
+/// The window can close between the compositor naming its node and the stream
+/// being linked. No removal is ever seen then, because the node was gone before
+/// this client looked.
+#[test]
+fn a_cast_gone_before_the_first_link_is_not_replaced_by_another_source() {
+    let Some(pipewire) = PrivatePipeWire::start_with_session_manager() else {
+        return;
+    };
+    let mut chosen = FakeCast::start(pipewire.remote(), (64, 32), 10);
+    let _other = FakeCast::start(pipewire.remote(), (64, 32), 200);
+    let node_id = chosen.node_id;
+    chosen.close();
+
+    let stream = PipeWireStream::connect_to(node_id, Some(pipewire.remote())).unwrap();
+
+    match stream.frames().recv_timeout(PATIENCE) {
+        Err(RecvTimeoutError::Disconnected) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("the stream never ended"),
+        Ok(frame) => panic!("recorded a source of shade {}", frame.bytes[0]),
+    }
+    let errors = errors_until_ended(&stream);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("target not found"), "{errors:?}");
+}
+
 #[test]
 fn a_change_of_format_does_not_end_the_stream() {
     let Some(pipewire) = PrivatePipeWire::start_with_session_manager() else {

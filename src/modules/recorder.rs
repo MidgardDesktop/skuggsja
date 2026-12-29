@@ -394,6 +394,17 @@ fn seal_last_frame(sink: &mut dyn EncoderSink, last: Option<&VideoFrame>) {
     }
 }
 
+/// A stream failure still waiting on the control channel, if there is one.
+///
+/// For an end the user did not ask for: before calling it a normal finish, look
+/// whether something broke.
+pub fn unread_failure(control: &Receiver<CastControl>) -> Option<String> {
+    control.try_iter().find_map(|message| match message {
+        CastControl::Error(why) => Some(why),
+        CastControl::Negotiated(_) | CastControl::Ended => None,
+    })
+}
+
 /// The loop proper. Split out of [`pump_frames`] so the closing frame has
 /// exactly one place to be written, rather than one per `return`.
 #[allow(clippy::too_many_arguments)]
@@ -459,13 +470,10 @@ fn pump_until_done(
             // normally parked right here when it does, so the reason is still
             // unread on the control channel.
             Err(RecvTimeoutError::Disconnected) => {
-                return control
-                    .try_iter()
-                    .find_map(|message| match message {
-                        CastControl::Error(why) => Some(PumpOutcome::StreamError(why)),
-                        CastControl::Negotiated(_) | CastControl::Ended => None,
-                    })
-                    .unwrap_or(PumpOutcome::StreamEnded)
+                return match unread_failure(control) {
+                    Some(why) => PumpOutcome::StreamError(why),
+                    None => PumpOutcome::StreamEnded,
+                }
             }
         }
 

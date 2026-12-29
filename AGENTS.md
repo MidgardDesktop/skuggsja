@@ -820,13 +820,16 @@ PLAN.md's Architecture section is binding; read it first. Summary:
     waits on `CastSession::wait_closed()` and sets the stop flag, and the pw
     thread quits when the cast's node leaves PipeWire's registry. A stream that
     goes `Unconnected` (PipeWire died) ends it as a failure; `Paused` never
-    ends it, because every change of format passes through it. Keep
-    `DONT_RECONNECT` on the stream: without it the session manager links an
-    orphaned stream to another video source, whose frames then land in the
-    file. `capture/screencast/fakes.rs` has the private PipeWire and the fake
-    compositor that test this; those tests skip where `pipewire`,
-    `wireplumber` or `dbus-daemon` is not installed (CI has only the
-    libraries).
+    ends it, because every change of format passes through it. Keep both
+    `DONT_RECONNECT` and `node.dont-fallback` on the stream: without them the
+    session manager links it to another video source, whose frames then land in
+    the file. The first covers a stream that was already linked, the second a
+    node that was gone before the first link. An end the user did not ask for
+    reads any waiting `CastControl::Error` (`recorder::unread_failure`) before
+    it counts as a clean finish. `capture/screencast/fakes.rs` has the private
+    PipeWire and the fake compositor that test this; those tests skip where
+    `pipewire`, `wireplumber` or `dbus-daemon` is not installed (CI has only
+    the libraries).
   - **Subscribe before `Start`.** `PipeWireStreamAdded` fires ~immediately
     after `Start`; subscribing afterwards loses the race. `Session.Closed`
     is subscribed even earlier, because a bad `RecordWindow` id is accepted

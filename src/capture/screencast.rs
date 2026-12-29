@@ -134,8 +134,9 @@
 //! on [`CastSession::wait_closed`], and the pw thread watches PipeWire's
 //! registry for the cast's node being removed, then quits its loop and sends
 //! [`CastControl::Ended`] with no error, because this is a clean finish. The
-//! stream also connects with `DONT_RECONNECT`: without it the session manager
-//! is free to link an orphaned stream to a *different* video source.
+//! stream also asks the session manager twice not to give it a *different*
+//! video source: `DONT_RECONNECT` covers a stream that was already linked, and
+//! `node.dont-fallback` one whose node was gone before the first link.
 //!
 //! **Stream error:** the pw thread reports [`CastControl::Error`], then
 //! quits its own loop and sends [`CastControl::Ended`]. The owner still
@@ -1100,6 +1101,11 @@ fn stream_thread(
         *pipewire::keys::MEDIA_TYPE => "Video",
         *pipewire::keys::MEDIA_CATEGORY => "Capture",
         *pipewire::keys::MEDIA_ROLE => "Screen",
+        // If the chosen node is already gone when the stream is first linked,
+        // fail instead of taking the default video source. `DONT_RECONNECT`
+        // below only covers a stream that has been linked once. A WirePlumber
+        // property, with no constant in the bindings.
+        "node.dont-fallback" => "true",
     };
 
     // The stream's name is visible to every PipeWire client, so it says what
@@ -1244,7 +1250,8 @@ fn stream_thread(
         pipewire::spa::utils::Direction::Input,
         Some(node_id),
         pipewire::stream::StreamFlags::AUTOCONNECT
-            // Never record anything but the node the user chose.
+            // Once linked, never move to another source. The first link is
+            // covered by `node.dont-fallback` above.
             | pipewire::stream::StreamFlags::DONT_RECONNECT
             | pipewire::stream::StreamFlags::MAP_BUFFERS
             | pipewire::stream::StreamFlags::RT_PROCESS,
